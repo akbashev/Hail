@@ -1,13 +1,13 @@
 {
-  "originHash" : "55f57b0dd2371e134d83871834e36b48a14f72daa6fef1e0f31f236aecd1d5f8",
+  "originHash" : "68bb256dbd9b44fd45c51a5b74a9f99b8e3a2fe6cdf3020af187aea6808345e0",
   "pins" : [
     {
       "identity" : "anylanguagemodel",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/akbashev/AnyLanguageModel.git",
       "state" : {
-        "branch" : "response-says-why-it-ended",
-        "revision" : "b3924be19b2c68c88de8ade7fc8a768fcedb6893"
+        "branch" : "turgai-integration",
+        "revision" : "04e750e2b4493037b684c3890190febb67adbf2b"
       }
     },
     {

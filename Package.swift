@@ -22,9 +22,10 @@ let package = Package(
         .package(url: "https://github.com/akbashev/cluster-virtual-actors.git", branch: "stable-references"),
         .package(url: "https://github.com/akbashev/cluster-event-sourcing.git", branch: "turgai-integration"),
         .package(
-            // A response that says it reached its token limit, until upstream has it.
+            // A response that says it reached its token limit, and the schema of a type that holds
+            // itself, until upstream has them.
             url: "https://github.com/akbashev/AnyLanguageModel.git",
-            branch: "response-says-why-it-ended",
+            branch: "turgai-integration",
             traits: ["AsyncHTTPClient", .trait(name: "Llama", condition: .when(traits: ["Llama"]))]
         ),
         .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.0"),

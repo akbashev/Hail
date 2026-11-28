@@ -129,7 +129,6 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         Self.pluginKey
     }
 
-    private var actorSystem: ClusterSystem!
     private var activeAgentIndex: ActiveAgentIndex?
     private let deliveryTracker: AgentDeliveryTracker
     private let routerConfiguration: ModelRouterConfiguration
@@ -304,13 +303,18 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         return workspace
     }
 
-    public func definition(for spawnConfig: AgentSpawnConfig) async throws -> AgentDefinition {
+    /// The definition of the agent `spawnConfig` spawns, as the host gives it to an agent on
+    /// `actorSystem`.
+    public func definition(
+        for spawnConfig: AgentSpawnConfig, on actorSystem: ClusterSystem
+    ) async throws -> AgentDefinition {
         try await definitionProvider?(spawnConfig, actorSystem)
             ?? .defaultDefinition(for: spawnConfig.agentID.role)
     }
 
+    /// The model the agent `agentID` asks, as the host selects it for an agent on `actorSystem`.
     public func modelConfiguration(
-        for agentID: AgentID
+        for agentID: AgentID, on actorSystem: ClusterSystem
     ) async throws(AgentRuntimeError) -> ModelConfiguration {
         do {
             return try await modelSelectionProvider(ModelSelectionRequest(agentID: agentID), actorSystem)
@@ -429,7 +433,6 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
     // MARK: Lifecycle hooks
 
     public func start(_ system: ClusterSystem) async throws {
-        self.actorSystem = system
         self.modelRouter = ModelRouter(
             configuration: routerConfiguration,
             modelEndpointProvider: modelEndpointProvider.map { provider in
@@ -444,7 +447,6 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
     public func stop(_ system: ClusterSystem) async {
         await deliveryTracker.cancelAll()
         self.activeAgentIndex = nil
-        self.actorSystem = nil
     }
 
     nonisolated public func onActorReady<Act: DistributedActor>(_ actor: Act) where Act.ID == ClusterSystem.ActorID {}

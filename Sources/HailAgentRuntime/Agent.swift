@@ -113,7 +113,7 @@ public distributed actor Agent: AsyncSequence {
         let workspace = try await actorSystem.agentRuntime.workspace(for: spawnConfig)
         // Configuration is supplied by the embedding host. Hail neither knows
         // nor assumes where definitions are persisted.
-        let definition = try await actorSystem.agentRuntime.definition(for: spawnConfig)
+        let definition = try await actorSystem.agentRuntime.definition(for: spawnConfig, on: actorSystem)
         self.definition = definition
         self.workspace = workspace
         self.agentDirectoryID = spawnConfig.agentDirectoryID
@@ -645,7 +645,7 @@ public distributed actor Agent: AsyncSequence {
             // edits made while the turn is running cannot mix configuration
             // across model rounds, tool calls, or compaction.
             do {
-                definition = try await runtime.definition(for: self.spawnConfig)
+                definition = try await runtime.definition(for: self.spawnConfig, on: actorSystem)
             } catch {
                 throw mapInfrastructureDependencyError(
                     error,
@@ -653,7 +653,7 @@ public distributed actor Agent: AsyncSequence {
                 )
             }
             instructions = runtime.promptInstructions
-            modelConfiguration = try await runtime.modelConfiguration(for: state.agentID)
+            modelConfiguration = try await runtime.modelConfiguration(for: state.agentID, on: actorSystem)
         }
 
         let promptContext = PromptContext(

@@ -153,9 +153,9 @@ extension Tool where Call == Never {
 /// A tool call running in its scope, held by the scope it was called from. Ending it is how the
 /// call ends: with its result, or cancelled if it's left first. Dropped, it's cancelled.
 struct Scope: ~Copyable, Sendable {
-    /// The call that opened it, and its turn.
+    /// The call that opened it, and its turn: none for a tab restored from the agent's history.
     let origin: Origin?
-    /// The page it shows, for the page in focus: opened again whenever it's shown.
+    /// The page it shows, for a call that landed on one: its tab, opened again whenever it's shown.
     var address: ToolPageAddress?
     /// The call still working in it; nil once the call has its result.
     let running: RunningCall?

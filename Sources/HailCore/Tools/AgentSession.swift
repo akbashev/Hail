@@ -46,21 +46,17 @@ public struct TurnTools: Sendable {
 /// Every call runs in a scope of its own, under the scope whose tool it called; the root offers
 /// the host's tools.
 ///
-/// Calls still working sit side by side: one stays open while the model does other things, until
-/// it has its result, and a call that worked with the model collapses to its result. A finished
-/// call's scope shows what its result links to. A page is what the agent looks at: its focus, one
-/// at a time, the page the last call landed on, offering its links. Landing elsewhere moves it,
-/// and the page it leaves offers nothing more. Answering ends none of them: a turn is a span of
-/// time in the tree, and the next turn begins where the last one left off.
+/// Scopes sit side by side, like tabs: opening one leaves the others as they are. A call still
+/// working stays open while the model does other things, until it has its result. A finished
+/// call's scope shows what its result links to. A call that worked with the model collapses to
+/// its result. Answering ends none of them: a turn is a span of time in the
+/// tree, and the next turn begins where the last one left off.
 public struct AgentSession: ~Copyable, Sendable {
     private var tools: [String: AnyTool] = [:]
     /// What the addresses calls land on open to: the host's, for this turn.
     private var pages: any ToolPages = NoToolPages()
     /// The scopes opened from the root, oldest first.
     private var children: [InnerScope] = []
-    /// What the agent looks at: the page the last call landed on, with its links. A call of one
-    /// of them runs from the root, so moving the focus ends no call that's still working.
-    private var focus: InnerScope?
     /// The turn the model is in: the turn each call it makes is opened in.
     private var turn = TurnID()
 
@@ -81,15 +77,15 @@ public struct AgentSession: ~Copyable, Sendable {
         register(tools: turnTools.tools)
     }
 
-    /// Begins a turn where the last one left off. The page in focus is refreshed from its
-    /// address, to offer its links as they are now; completed results without a page are
+    /// Begins a turn where the last one left off. Open page tabs are refreshed from their
+    /// addresses, to offer their links as they are now; completed results without a page are
     /// closed. Each call still working hears the turn, and offers what it offers now, or finishes:
     /// what it came to is returned, as what arrived since the last turn.
     public mutating func begin(_ turn: TurnID) async -> [Arrival] {
         self.turn = turn
-        // The page in focus stays in focus: a new conversational turn doesn't move it. Refresh it
-        // through its address so what it offers reflects the resource's state now. Link-only
-        // result scopes are temporary and end with their turn.
+        // A page is a tab: a new conversational turn does not close it. Refresh it through its
+        // address so what it offers reflects the resource's state now. Link-only result scopes
+        // are temporary and end with their turn.
         for entry in entries where entry.scope.read({ $0.running == nil }) == true {
             guard let address = entry.scope.read({ $0.address }) ?? nil else {
                 await remove(entry.scope, from: entry.parent)
@@ -100,8 +96,8 @@ public struct AgentSession: ~Copyable, Sendable {
                 let links = page.links.map { AnyTool($0) }
                 entry.scope.modify { (token: inout Scope) in token.links = links }
             } catch {
-                // The resource behind the page is gone or unreachable, so it can no longer offer
-                // its links: nothing is in focus.
+                // The resource behind the tab is gone or unreachable, so the tab can no longer
+                // offer its links.
                 await remove(entry.scope, from: entry.parent)
             }
         }
@@ -145,9 +141,8 @@ public struct AgentSession: ~Copyable, Sendable {
     /// Ends every scope still open well, as a turn that ended normally does: each call finishes
     /// with what it has. Only the root is left.
     public mutating func finish() async {
-        let open = children + (focus.map { [$0] } ?? [])
+        let open = children
         children = []
-        focus = nil
         for scope in open.reversed() {
             if let token = scope.take() { await token.finish() }
         }
@@ -156,36 +151,32 @@ public struct AgentSession: ~Copyable, Sendable {
     /// Cancels every scope still open, as a turn that failed or was cancelled does: their calls
     /// stop, and are waited for. Only the root is left.
     public mutating func end() async {
-        let open = children + (focus.map { [$0] } ?? [])
+        let open = children
         children = []
-        focus = nil
         for scope in open.reversed() {
             if let token = scope.take() { await token.end() }
         }
     }
 
-    /// The scope a call opens under: the root, or an open scope; or where the page in focus is.
+    /// The scope a call opens under: the root, or an open scope.
     private enum Parent {
         case root
         case scope(InnerScope)
-        case focus
     }
 
     /// Every open scope with the scope it's under, in the order the model sees their tools: the
-    /// page in focus first, then the calls' scopes, the newest first, and inside each, its own
-    /// children before it.
+    /// newest first, and inside each, its own children before it.
     private var entries: [(scope: InnerScope, parent: Parent)] {
         func walk(_ scopes: [InnerScope], under parent: Parent) -> [(scope: InnerScope, parent: Parent)] {
             scopes.reversed().flatMap { scope in
                 walk(scope.read { $0.children } ?? [], under: .scope(scope)) + [(scope, parent)]
             }
         }
-        return walk(focus.map { [$0] } ?? [], under: .focus) + walk(children, under: .root)
+        return walk(children, under: .root)
     }
 
-    /// The tools the model can call now: the page in focus's, every open scope's, the newest and
-    /// innermost first, then the root's. A name offered earlier in that order hides the same name
-    /// later.
+    /// The tools the model can call now: every open scope's, the newest and innermost first, then
+    /// the root's. A name offered earlier in that order hides the same name later.
     public func allTools() -> [AnyTool] {
         var seen: Set<String> = []
         let open = entries.flatMap { $0.scope.read { $0.tools } ?? [] }
@@ -228,7 +219,6 @@ public struct AgentSession: ~Copyable, Sendable {
         switch parent {
         case .root: children
         case .scope(let scope): scope.read { $0.children } ?? []
-        case .focus: focus.map { [$0] } ?? []
         }
     }
 
@@ -236,12 +226,11 @@ public struct AgentSession: ~Copyable, Sendable {
         switch parent {
         case .root: children = scopes
         case .scope(let scope): scope.modify { (token: inout Scope) in token.children = scopes }
-        case .focus: focus = scopes.last
         }
     }
 
-    /// Opens `token` under `parent`, beside the scopes already there: opening one leaves the
-    /// others as they are.
+    /// Opens `token` under `parent`, beside the scopes already there: like tabs, opening one
+    /// leaves the others as they are.
     private mutating func open(_ token: consuming Scope?, under parent: Parent) async {
         switch consume token {
         case .some(let token): setChildren(children(of: parent) + [InnerScope(token)], of: parent)
@@ -275,9 +264,6 @@ public struct AgentSession: ~Copyable, Sendable {
             return try await answer(call, by: event, in: owner.scope, under: owner.parent)
         }
         let link = owner.scope.read { $0.links.first { $0.name == call.name } } ?? nil
-        // A link of the page in focus is called from the root: the page is a view, and moving
-        // the focus ends no call.
-        if case .focus = owner.parent { return try await start(call, link!, under: .root) }
         return try await start(call, link!, under: .scope(owner.scope))
     }
 
@@ -332,7 +318,7 @@ public struct AgentSession: ~Copyable, Sendable {
     }
 
     /// A call's result, under `parent`: what it links to is offered in a scope of its own, or the
-    /// page it landed on is put in focus.
+    /// page it landed on is opened in its tab.
     private mutating func finished(_ call: ToolCall, _ returned: CallReturn, under parent: Parent) async
         -> ToolExecution
     {
@@ -341,8 +327,7 @@ public struct AgentSession: ~Copyable, Sendable {
     }
 
     /// What comes after a call's result: its links, offered in a scope of their own; or its page,
-    /// opened now, in focus: the page already in focus, as it is now, or the one it moves to,
-    /// leaving the other.
+    /// opened now, in its tab: the one already open at that address, or a new one.
     private mutating func land(
         _ returned: CallReturn, from origin: Origin, under parent: Parent
     ) async -> (address: ToolPageAddress?, page: ToolPage?) {
@@ -363,12 +348,11 @@ public struct AgentSession: ~Copyable, Sendable {
                 page = nil
             }
             let links = (page?.links ?? []).map { AnyTool($0) }
-            if let focus, focus.read({ $0.address }) == address {
-                focus.modify { (token: inout Scope) in token.links = links }
+            if let tab = entries.first(where: { $0.scope.read { $0.address } == address }) {
+                tab.scope.modify { (token: inout Scope) in token.links = links }
             } else {
-                let left = focus
-                focus = InnerScope(Scope(origin: origin, address: address, running: nil, offered: [], links: links))
-                if let token = left?.take() { await token.end() }
+                await open(
+                    Scope(origin: origin, address: address, running: nil, offered: [], links: links), under: parent)
             }
             return (address, page)
         }

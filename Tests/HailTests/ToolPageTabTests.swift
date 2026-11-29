@@ -6,8 +6,8 @@ import Synchronization
 import Testing
 
 /// Calls that land on a page: the history keeps what they did and the address; the page is
-/// opened from its address, in one tab per address, whenever it's shown.
-@Suite("Pages and tabs")
+/// opened from its address whenever it's shown, and is the agent's focus, one at a time.
+@Suite("Pages and focus")
 struct PageTabTests {
     /// A place whose state the test changes: what it shows, and the tools it offers.
     final class Place: Sendable {
@@ -89,7 +89,7 @@ struct PageTabTests {
         #expect(session.schemas().map(\.name) == ["add", "open"])
     }
 
-    @Test("landing on an open page again keeps one tab, with its tools as they are now")
+    @Test("landing on the page in focus again keeps it in focus, with its tools as they are now")
     func oneTabPerAddress() async throws {
         let place = Place()
         var session = session(place)
@@ -116,7 +116,7 @@ struct PageTabTests {
         #expect(try await call(&session, "2", "reset").result.output == .text("did reset"))
     }
 
-    @Test("a page tab closes when its resource is gone")
+    @Test("nothing is in focus when the page's resource is gone")
     func gonePagesCloseAcrossTurns() async throws {
         let place = Place()
         var session = session(place)
@@ -127,5 +127,63 @@ struct PageTabTests {
 
         #expect(arrivals.isEmpty)
         #expect(session.schemas().map(\.name) == ["open"])
+    }
+
+    /// Two pages, each offering a tool called the same, each its own: `save`, which says which page
+    /// it saved, and a tool only that page has.
+    struct TwoPages: ToolPages {
+        func open(_ address: ToolPageAddress) async throws(ToolPageUnavailable) -> ToolPage {
+            ToolPage(
+                .text("page \(address.rawValue)"),
+                links: [Saving(page: address.rawValue), OfferedTool(name: "only_\(address.rawValue)")])
+        }
+    }
+
+    /// The page's own `save`.
+    struct Saving: HailCore.Tool {
+        let page: String
+        var name: String { "save" }
+        var description: String { "Saves page \(page)." }
+
+        func effect(for input: EmptyToolInput) throws -> ClockEffect { ClockEffect() }
+
+        func run(
+            _ input: EmptyToolInput, in scope: borrowing ToolScope<Never>, token: borrowing EffectToken<ClockEffect>
+        ) async throws -> CallReturn {
+            .text("saved \(page)")
+        }
+    }
+
+    /// Opens a page, by its address.
+    struct Opening: HailCore.Tool {
+        let page: String
+        var name: String { "open_\(page)" }
+        var description: String { "Opens page \(page)." }
+
+        func effect(for input: EmptyToolInput) throws -> ClockEffect { ClockEffect() }
+
+        func run(
+            _ input: EmptyToolInput, in scope: borrowing ToolScope<Never>, token: borrowing EffectToken<ClockEffect>
+        ) async throws -> CallReturn {
+            .text("opened \(page)", landing: ToolPageAddress(rawValue: page))
+        }
+    }
+
+    @Test("the page landed on last is in focus: its tools are offered, and the page it left offers none")
+    func landingMovesTheFocus() async throws {
+        var session = AgentSession()
+        session.offer(TurnTools(tools: [Opening(page: "a"), Opening(page: "b")], pages: TwoPages()))
+
+        _ = try await call(&session, "1", "open_a")
+        #expect(session.schemas().map(\.name) == ["save", "only_a", "open_a", "open_b"])
+        #expect(try await call(&session, "2", "save").result.output == .text("saved a"))
+
+        _ = try await call(&session, "3", "open_b")
+        #expect(session.schemas().map(\.name) == ["save", "only_b", "open_a", "open_b"])
+        #expect(try await call(&session, "4", "save").result.output == .text("saved b"))
+
+        // Going back to a page puts it in focus again, though it was opened before.
+        _ = try await call(&session, "5", "open_a")
+        #expect(try await call(&session, "6", "save").result.output == .text("saved a"))
     }
 }

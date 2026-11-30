@@ -80,18 +80,23 @@ public struct ModelToolCall: Sendable {
 /// What the session gives back for a tool call: the call's result, and the tools it offers now,
 /// for the rest of the request.
 public struct ToolAnswer: Sendable {
-    /// What the call did, as the history keeps it: for one that shows a scope's page, the page,
-    /// with the tools it offers.
+    /// What the call did, as the history keeps it.
     public let result: ToolResult
+    /// The page it landed on, as it is now: read after the result, in this request only.
+    public let page: ToolPage?
     public let tools: [AnyTool]
 
-    public init(result: ToolResult, tools: [AnyTool]) {
+    public init(result: ToolResult, page: ToolPage? = nil, tools: [AnyTool]) {
         self.result = result
+        self.page = page
         self.tools = tools
     }
 
-    /// What the model reads for the call: what it did.
-    public var reading: String { result.output.textRepresentation }
+    /// What the model reads for the call: the result, then the page it landed on.
+    public var reading: String {
+        ([result.output.textRepresentation] + (page.map { [$0.reading] } ?? []))
+            .joined(separator: "\n\n")
+    }
 }
 
 /// The way back to the request for one tool call's answer.

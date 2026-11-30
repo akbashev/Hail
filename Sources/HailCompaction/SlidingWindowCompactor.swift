@@ -149,18 +149,17 @@ public struct SlidingWindowCompactor: ContextCompactor {
     }
 
     /// What a closed turn takes in a request: what was said, the answer, and the results that
-    /// showed a scope's page, which earlier turns keep while the scope is open: counted whether
-    /// it still is or not, so the estimate never falls short.
+    /// landed on pages, which earlier turns keep.
     private func cost(_ turn: AgentHistory.ClosedTurn) -> Int {
         let answer: Int =
             switch turn.outcome {
             case .replied(let reply): estimator.estimate(Self.text(of: reply.content))
             case .failed, .cancelled, .interrupted: 0
             }
-        let pages = turn.steps.map { step in
-            if case .resulted(let result, _) = step, result.scope?.shown != nil { cost(step) } else { 0 }
+        let landed = turn.steps.map { step in
+            if case .resulted(let result, _) = step, result.landed != nil { cost(step) } else { 0 }
         }
-        return estimator.estimate(Self.text(of: turn.input.content)) + answer + pages.reduce(0, +)
+        return estimator.estimate(Self.text(of: turn.input.content)) + answer + landed.reduce(0, +)
     }
 
     /// What one step of work takes in a request: a call with its arguments, or a result.

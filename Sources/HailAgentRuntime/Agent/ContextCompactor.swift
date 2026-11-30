@@ -181,7 +181,8 @@ public struct PreparedRequest: Sendable {
     public func receiving(_ arrivals: [Arrival]) -> PreparedRequest {
         guard !arrivals.isEmpty, case .prompt(let input)? = openTurn.first else { return self }
         let arrived = arrivals.map { arrival in
-            Transcript.Segment.text(.init(content: arrival.words))
+            Transcript.Segment.text(
+                .init(content: "\(arrival.call.name) finished meanwhile: \(arrival.output.textRepresentation)"))
         }
         return PreparedRequest(
             prefix: prefix, history: history,

@@ -164,6 +164,42 @@ struct ToolRegistryTests {
         #expect(!output.result.textRepresentation.isEmpty)
     }
 
+    /// A tool that links to the generated-input tool, as a page links to the next one.
+    struct LinkingTool: HailCore.Tool {
+        typealias Input = EmptyToolInput
+        let name = "start"
+        let description = "Starts, and links to what comes next."
+
+        func effect(for input: Input) throws -> ClockEffect { ClockEffect() }
+
+        func run(_ input: Input, in scope: borrowing ToolScope<Never>, token: borrowing EffectToken<ClockEffect>)
+            async throws -> CallReturn
+        {
+            .text("Started.", links: [GeneratedInputTool()])
+        }
+    }
+
+    @Test("a result's links are offered in its call's scope, first; calling another tool leaves it open, like a tab")
+    func linksAreOffered() async throws {
+        var registry = AgentSession()
+        registry.register(tools: [LinkingTool(), NowTool()])
+        #expect(registry.schemas().map(\.name) == ["now", "start"])
+
+        let results = try await registry.execute([
+            ToolCall(id: "1", name: "start", arguments: GeneratedContent(properties: [:]))
+        ])
+        #expect(results[0].output.textRepresentation == "Started.")
+        #expect(registry.schemas().map(\.name) == ["generated_input", "now", "start"])
+
+        let echoed = try await registry.execute([
+            ToolCall(id: "2", name: "generated_input", arguments: GeneratedContent(properties: ["message": "hi"]))
+        ])
+        #expect(echoed[0].output == .text("hi"))
+
+        _ = try await registry.execute([ToolCall(id: "3", name: "now", arguments: GeneratedContent(properties: [:]))])
+        #expect(registry.schemas().map(\.name) == ["generated_input", "now", "start"])
+    }
+
     /// Builds a list of names with the model, a call at a time: the names are a local of its
     /// scope, and making the list is its result.
     struct ListTool: HailCore.Tool {
@@ -187,7 +223,7 @@ struct ToolRegistryTests {
             async throws -> CallReturn
         {
             var names: [String] = []
-            await scope.show(.text("Started."), as: ScopeName("list"), offering: Self.options)
+            await scope.show(.text("Started."), offering: Self.options)
             while let event = await scope.next() {
                 switch consume event {
                 case .turn(let turn):
@@ -207,8 +243,6 @@ struct ToolRegistryTests {
                     case .make:
                         return .text("Made: \(names.joined(separator: ", "))")
                     }
-                case .childEnded(let child):
-                    await child.pass()
                 }
             }
             throw CancellationError()
@@ -227,15 +261,15 @@ struct ToolRegistryTests {
         var registry = AgentSession()
         registry.register(tools: [ListTool()])
         let started = try await call(&registry, "1", "start")
-        #expect(started.result.output.textRepresentation.hasPrefix("Started."))
-        #expect(registry.schemas().map(\.name) == ["start", "list_add", "list_make", "list_cancel"])
+        #expect(started.result.output.textRepresentation == "Started.")
+        #expect(registry.schemas().map(\.name) == ["add", "make", "start"])
 
-        _ = try await call(&registry, "2", "list_add", adding: "Ann")
+        _ = try await call(&registry, "2", "add", adding: "Ann")
         // A call that fails fails alone: the scope goes on as it was.
-        #expect(try await call(&registry, "3", "list_add", adding: "Ann").result.isError)
-        _ = try await call(&registry, "4", "list_add", adding: "Bob")
+        #expect(try await call(&registry, "3", "add", adding: "Ann").result.isError)
+        _ = try await call(&registry, "4", "add", adding: "Bob")
 
-        let made = try await call(&registry, "5", "list_make")
+        let made = try await call(&registry, "5", "make")
         #expect(made.result.output.textRepresentation == "Made: Ann, Bob")
         #expect(registry.schemas().map(\.name) == ["start"])
     }
@@ -245,15 +279,15 @@ struct ToolRegistryTests {
         var scope = AgentSession()
         scope.offer(TurnTools(tools: [ListTool()]))
         _ = try await call(&scope, "1", "start")
-        _ = try await call(&scope, "2", "list_add", adding: "Ann")
+        _ = try await call(&scope, "2", "add", adding: "Ann")
 
         // The next turn begins inside the open scope: it offers what it offers, and nothing
         // arrived, since no call was still working.
         let arrivals = await scope.begin(TurnID())
         #expect(arrivals.isEmpty)
-        #expect(scope.schemas().map(\.name) == ["start", "list_add", "list_make", "list_cancel"])
-        _ = try await call(&scope, "3", "list_add", adding: "Bob")
-        #expect(try await call(&scope, "4", "list_make").result.output.textRepresentation == "Made: Ann, Bob")
+        #expect(scope.schemas().map(\.name) == ["add", "make", "start"])
+        _ = try await call(&scope, "3", "add", adding: "Bob")
+        #expect(try await call(&scope, "4", "make").result.output.textRepresentation == "Made: Ann, Bob")
     }
 
     @Test("a call still working stays open beside other calls, until ending the agent's scope cancels it")
@@ -262,23 +296,23 @@ struct ToolRegistryTests {
         registry.register(tools: [ListTool(), NowTool()])
         _ = try await call(&registry, "1", "start")
         _ = try await call(&registry, "2", "now")
-        #expect(registry.schemas().map(\.name) == ["now", "start", "list_add", "list_make", "list_cancel"])
-        _ = try await call(&registry, "3", "list_add", adding: "Ann")
+        #expect(registry.schemas().map(\.name) == ["add", "make", "now", "start"])
+        _ = try await call(&registry, "3", "add", adding: "Ann")
 
         await registry.end()
         #expect(registry.schemas().map(\.name) == ["now", "start"])
     }
 
-    @Test("two calls can work side by side, each answering its own: their tools are named by their scopes")
+    @Test("two calls can work side by side, each answering its own")
     func callsSideBySide() async throws {
         var registry = AgentSession()
         registry.register(tools: [ListTool(), SecondListTool()])
         _ = try await call(&registry, "1", "start")
         _ = try await call(&registry, "2", "start_second")
-        _ = try await call(&registry, "3", "list_add", adding: "Ann")
-        _ = try await call(&registry, "4", "second_add", adding: "Bob")
-        #expect(try await call(&registry, "5", "list_make").result.output.textRepresentation == "Made: Ann")
-        #expect(try await call(&registry, "6", "second_make").result.output.textRepresentation == "Made: Bob")
+        _ = try await call(&registry, "3", "add", adding: "Ann")
+        _ = try await call(&registry, "4", "add_second", adding: "Bob")
+        #expect(try await call(&registry, "5", "make").result.output.textRepresentation == "Made: Ann")
+        #expect(try await call(&registry, "6", "make_second").result.output.textRepresentation == "Made: Bob")
     }
 
     /// A second list, with tools of its own names, to work beside the first.
@@ -287,8 +321,10 @@ struct ToolRegistryTests {
         typealias Call = ListTool.Call
         var name: String { "start_second" }
         var description: String { "Starts another list." }
-        /// The same tools as the first list: its scope's name keeps them apart.
-        static let options = ListTool.options
+        static let options: [ScopeOption<Call>] = [
+            ScopeOption(name: "add_second", description: "Adds a name.", input: ListTool.Name.self) { .add($0.name) },
+            ScopeOption(name: "make_second", description: "Makes the list.", input: EmptyToolInput.self) { _ in .make },
+        ]
 
         func effect(for input: Input) throws -> ClockEffect { ClockEffect() }
 
@@ -296,7 +332,7 @@ struct ToolRegistryTests {
             async throws -> CallReturn
         {
             var names: [String] = []
-            await scope.show(.text("Started."), as: ScopeName("second"), offering: Self.options)
+            await scope.show(.text("Started."), offering: Self.options)
             while let event = await scope.next() {
                 switch consume event {
                 case .turn(let turn):
@@ -310,8 +346,6 @@ struct ToolRegistryTests {
                     case .make:
                         return .text("Made: \(names.joined(separator: ", "))")
                     }
-                case .childEnded(let child):
-                    await child.pass()
                 }
             }
             throw CancellationError()
@@ -329,7 +363,7 @@ struct ToolRegistryTests {
         func run(
             _ input: Input, in scope: borrowing ToolScope<ListTool.Call>, token: borrowing EffectToken<ClockEffect>
         ) async throws -> CallReturn {
-            await scope.show(.text("Listening."), as: ScopeName("silent"), offering: ListTool.options)
+            await scope.show(.text("Listening."), offering: ListTool.options)
             while let event = await scope.next() { _ = consume event }
             throw CancellationError()
         }
@@ -340,12 +374,12 @@ struct ToolRegistryTests {
         var registry = AgentSession()
         registry.register(tools: [SilentTool()])
         _ = try await call(&registry, "1", "silent")
-        let unanswered = try await call(&registry, "2", "silent_add", adding: "Ann")
+        let unanswered = try await call(&registry, "2", "add", adding: "Ann")
         #expect(unanswered.result.isError)
         #expect(unanswered.result.output.textRepresentation.contains("no answer"))
     }
 
-    /// Fails, with a page of its own.
+    /// Fails, with a page linking the tool to recover with.
     struct ExistsTool: HailCore.Tool {
         typealias Input = EmptyToolInput
         var name: String { "make" }
@@ -356,18 +390,18 @@ struct ToolRegistryTests {
         func run(_ input: Input, in scope: borrowing ToolScope<Never>, token: borrowing EffectToken<ClockEffect>)
             async throws -> CallReturn
         {
-            throw ToolPageError(.text("It already exists."))
+            throw ToolPageError(.text("It already exists.", links: [GeneratedInputTool()]))
         }
     }
 
-    @Test("a failure is what went wrong, as the model reads it: it offers nothing")
-    func failuresOfferNothing() async throws {
+    @Test("a failure is a page too: its links are offered, like a result's")
+    func failuresLink() async throws {
         var registry = AgentSession()
         registry.register(tools: [ExistsTool()])
         let failed = try await call(&registry, "1", "make")
         #expect(failed.result.isError)
         #expect(failed.result.output.textRepresentation == "It already exists.")
-        #expect(registry.schemas().map(\.name) == ["make"])
+        #expect(registry.schemas().map(\.name) == ["generated_input", "make"])
     }
 
     @Test("called with no model, a call's result is the first page its scope shows")

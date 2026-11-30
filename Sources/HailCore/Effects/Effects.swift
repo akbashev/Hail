@@ -525,6 +525,15 @@ public func withDependencies<Result>(
     }
 }
 
+/// Showing what a menu offers: nothing outside the agent changes or is read.
+public struct MenuEffect: ScopedEffect, Sendable {
+    public let name = "tools.menu"
+
+    public init() {}
+
+    public static func run(in token: borrowing EffectToken<MenuEffect>) async throws {}
+}
+
 public struct ClockEffect: ScopedEffect, Sendable {
     public let name = "clock"
 

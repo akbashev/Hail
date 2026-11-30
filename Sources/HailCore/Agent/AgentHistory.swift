@@ -188,9 +188,9 @@ extension AgentHistory {
         /// What the runtime told the model in the turn, as the model was told it.
         case noticed(Notice, at: Date)
 
-        /// The page a result landed on.
-        public var landed: ToolPageAddress? {
-            if case .resulted(let result, _) = self { result.landed } else { nil }
+        /// What a result did to a scope.
+        public var scope: ScopeMark? {
+            if case .resulted(let result, _) = self { result.scope } else { nil }
         }
     }
 

@@ -96,24 +96,27 @@ struct PromptAssemblyPersonaTests {
         #expect(request.history.map(text(in:)) == ["weather?", "sunny"])
     }
 
-    @Test("an earlier turn keeps the call that last landed on each page, with its address")
-    func earlierTurnKeepsItsLastLandings() throws {
-        let address = ToolPageAddress(rawValue: "weather")
-        let landing = { (id: String, did: String) -> [AgentHistory.Event] in
+    @Test("an earlier turn keeps the page each scope still open showed last, at its call, and none of an ended one")
+    func earlierTurnKeepsOpenScopesPages() throws {
+        let call = { (id: String, did: String, mark: ScopeMark) -> [AgentHistory.Event] in
             [
-                .called(ToolCall(id: id, name: "getWeather", arguments: GeneratedContent(properties: [:])), at: Date()),
-                .resulted(
-                    ToolResult(toolCallID: id, name: "getWeather", output: .text(did), landed: address), at: Date()),
+                .called(ToolCall(id: id, name: "change", arguments: GeneratedContent(properties: [:])), at: Date()),
+                .resulted(ToolResult(toolCallID: id, name: "change", output: .text(did), scope: mark), at: Date()),
             ]
         }
+        let weather = ScopeName("weather")
+        let list = ScopeName("list")
         // The same call ID twice, as a model may reuse one: the place decides, not the ID.
         let request = assembleStandardPrompt(
             try context(
-                [received("weather?")] + landing("1", "checked") + landing("1", "checked again") + [
-                    replied(GeneratedContent("done"))
-                ]))
+                [received("weather?")]
+                    + call("1", "weather page", ScopeMark(shown: weather))
+                    + call("1", "weather page again", ScopeMark(shown: weather))
+                    + call("2", "list page", ScopeMark(shown: list))
+                    + call("3", "list made", ScopeMark(ended: [list]))
+                    + [replied(GeneratedContent("done"))]))
 
-        #expect(request.history.map(text(in:)) == ["weather?", "", "checked again\n→ weather", "done"])
+        #expect(request.history.map(text(in:)) == ["weather?", "", "weather page again", "done"])
     }
 
     @Test("the open turn is whole and last")

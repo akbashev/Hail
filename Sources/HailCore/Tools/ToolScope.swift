@@ -14,9 +14,10 @@ import Synchronization
 /// ``EffectToken``. It can't be stored, captured, or returned, so nothing about the call can live
 /// outside the call: its state is the tool's locals.
 ///
-/// A tool that has its result at once never uses it. A tool that needs more from the model shows
-/// it a page, offering tools of its own, and answers the model's calls to them, one at a time,
-/// until it returns its result.
+/// A tool that has its result at once never uses it. A tool that needs more from the model opens
+/// its scope: it shows a page, under a name that says what's open, offering tools of its own,
+/// named after it. It answers the model's calls to them, one at a time, until it returns its
+/// result, throws, or continues as another call. The scope lasts exactly as long as the call.
 public struct ToolScope<Call: Sendable>: ~Escapable, ~Copyable {
     let channel: ScopeChannel<Call>
 
@@ -29,10 +30,11 @@ public struct ToolScope<Call: Sendable>: ~Escapable, ~Copyable {
         self.channel = copy channel
     }
 
-    /// Shows the model where the call is, offering what it can call inside it. This answers the
-    /// call that opened the scope.
-    public func show(_ page: ToolPage, offering options: [ScopeOption<Call>]) async {
-        await channel.answer(.shown(page, options.map(\.schema)), options: options)
+    /// Opens the scope as `name`: shows the model where the call is, offering what it can call
+    /// inside it, each by its own name under `name`. This answers the call that opened it. An open
+    /// scope of the same name is shown instead, and this call ends.
+    public func show(_ page: ToolPage, as name: ScopeName, offering options: [ScopeOption<Call>]) async {
+        await channel.answer(.opened(name, page, options.map(\.schema)), options: options)
     }
 
     /// What happens next in the scope: the model calls a tool it offers, or comes back to it in a
@@ -150,42 +152,49 @@ extension Tool where Call == Never {
 
 // MARK: - The caller's side
 
-/// A tool call running in its scope, held by the scope it was called from. Ending it is how the
-/// call ends: with its result, or cancelled if it's left first. Dropped, it's cancelled.
+/// A tool call running in its scope, held by the scope it was called from, or the root. Ending
+/// it is how the call ends: with its result, or cancelled if it's left first. Dropped, it's
+/// cancelled.
 struct Scope: ~Copyable, Sendable {
-    /// The call that opened it, and its turn: none for a tab restored from the agent's history.
-    let origin: Origin?
-    /// The page it shows, for a call that landed on one: its tab, opened again whenever it's shown.
-    var address: ToolPageAddress?
-    /// The call still working in it; nil once the call has its result.
-    let running: RunningCall?
-    /// The tools the working call offers.
+    /// The call that opened it, and its turn.
+    let origin: Origin
+    /// What's open, as the model reads it: its tools are named after it.
+    let name: ScopeName
+    /// What it showed last: shown again when a call would open it a second time.
+    var page: ToolPage
+    /// The call working in it.
+    let running: RunningCall
+    /// The tools the working call offers, each by its own name.
     var offered: [ToolDefinition]
-    /// The tools its page links to: each called in a scope of its own, inside this one.
-    var links: [AnyTool]
     /// The scopes opened inside it, oldest first.
     var children: [InnerScope] = []
 
-    var tools: [AnyTool] { offered.map(AnyTool.init(offered:)) + links }
+    /// Its tools as the model calls them: each under its name, and ending it without finishing.
+    var tools: [AnyTool] {
+        offered.map { AnyTool(offered: $0, as: name.tool($0.name)) } + [AnyTool(cancelling: name)]
+    }
 
-    /// Cancels it, and every scope inside it, waiting for each call to stop.
+    /// The tool `name` the model called, as the working call knows it: none for one it doesn't
+    /// offer, or for cancelling.
+    func own(_ called: String) -> String? {
+        offered.first { self.name.tool($0.name) == called }?.name
+    }
+
+    /// Whether `called` is its cancelling.
+    func cancels(_ called: String) -> Bool { called == name.tool(Self.cancel) }
+
+    /// Its tool that ends it without finishing, under its name.
+    static let cancel = "cancel"
+
+    /// Cancels it, and every scope inside it first, waiting for each call to stop.
     consuming func end() async {
         for child in children.reversed() {
             if let token = child.take() { await token.end() }
         }
-        if let running { await running.end() }
+        await running.end()
     }
 
-    /// Ends it well, and every scope inside it first: each call's `next()` gives nil, and it
-    /// finishes, rather than being cancelled.
-    consuming func finish() async {
-        for child in children.reversed() {
-            if let token = child.take() { await token.finish() }
-        }
-        if let running { await running.finish() }
-    }
-
-    deinit { running?.task.cancel() }
+    deinit { running.task.cancel() }
 }
 
 /// A scope opened inside another, owned by it: a box, since a noncopyable value can't hold ones
@@ -252,7 +261,7 @@ struct RunningCall: Sendable {
         let event = await answer()
         await end()
         switch event {
-        case .shown(let page, _): return CallReturn(page)
+        case .opened(_, let page, _), .shown(let page, _): return CallReturn(page)
         case .finished(let returned): return returned
         case .failed(let error), .ended(let error): throw error
         }
@@ -285,6 +294,8 @@ func call<T: Tool>(_ tool: T, _ input: T.Input, authority: any Authority, origin
 /// What a scope answers its caller with: to the call that opened it, a call made in it, or a new
 /// turn.
 enum ScopeAnswer: Sendable {
+    /// The scope opened, as this name, showing this page, offering these tools.
+    case opened(ScopeName, ToolPage, [ToolDefinition])
     /// A page: the scope is open, offering these tools.
     case shown(ToolPage, [ToolDefinition])
     /// The call it answered failed; the scope is open as it was.

@@ -1258,7 +1258,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         await broadcast(.toolCompleted(result: result, at: Date()), to: connection)
 
         return (
-            ToolAnswer(result: result, page: execution.page, tools: session.allTools()),
+            ToolAnswer(result: result, tools: session.allTools()),
             calling.resulted(result, of: call)
         )
     }

@@ -30,10 +30,12 @@ struct ListenTool {
 }
 ```
 
-A tool's result can also say what comes next: tools the model can call next, offered beside the
-result, or a ``ToolPage`` the call opened. The model starts each turn from a few tools and reaches
-the rest through them, instead of seeing every tool at once. The tools a turn starts with are its
-``TurnTools``.
+A tool call is a function call. Most return at once. A tool that can't return until the model
+calls one of its tools opens a scope: it shows a ``ToolPage`` under a ``ScopeName`` that says
+what's open, and offers tools named after it, until it returns, throws, continues as another call,
+or is cancelled. The scope lasts exactly as long as the call. A ``ToolGroup`` is a menu: the root
+offers it in a sentence, and choosing one of its tools is that call, made in its place. The tools a
+turn starts with are its ``TurnTools``.
 
 ### Effects
 

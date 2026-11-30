@@ -64,10 +64,10 @@ public enum ToolFailureKind: Codable, Sendable, Equatable {
 public struct ToolResult: Codable, Sendable, Equatable {
     public let toolCallID: String
     public let name: String
-    /// What the call did.
+    /// What the call did: for one that shows a scope's page, the page, with the tools it offers.
     public let output: ToolOutput
-    /// The page the call landed on: only its address is kept, never what it showed.
-    public let landed: ToolPageAddress?
+    /// What the call did to a scope: showed its page, or ended it.
+    public let scope: ScopeMark?
     public let failureKind: ToolFailureKind?
 
     public var isError: Bool { failureKind != nil }
@@ -76,13 +76,13 @@ public struct ToolResult: Codable, Sendable, Equatable {
         toolCallID: String,
         name: String,
         output: ToolOutput,
-        landed: ToolPageAddress? = nil,
+        scope: ScopeMark? = nil,
         failureKind: ToolFailureKind? = nil
     ) {
         self.toolCallID = toolCallID
         self.name = name
         self.output = output
-        self.landed = landed
+        self.scope = scope
         self.failureKind = failureKind
     }
 
@@ -90,7 +90,21 @@ public struct ToolResult: Codable, Sendable, Equatable {
         case toolCallID = "tool_call_id"
         case name
         case output
-        case landed
+        case scope
         case failureKind = "failure_kind"
+    }
+}
+
+/// What a call did to scopes, as its result says: an earlier turn keeps the page each scope still
+/// open showed last.
+public struct ScopeMark: Codable, Sendable, Equatable {
+    /// The scope whose page the result is, as it was then.
+    public let shown: ScopeName?
+    /// The scopes that ended with this call: one it ended, and those inside it.
+    public let ended: [ScopeName]
+
+    public init(shown: ScopeName? = nil, ended: [ScopeName] = []) {
+        self.shown = shown
+        self.ended = ended
     }
 }

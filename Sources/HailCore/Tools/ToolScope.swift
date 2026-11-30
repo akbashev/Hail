@@ -14,9 +14,10 @@ import Synchronization
 /// ``EffectToken``. It can't be stored, captured, or returned, so nothing about the call can live
 /// outside the call: its state is the tool's locals.
 ///
-/// A tool that has its result at once never uses it. A tool that needs more from the model shows
-/// it a page, offering tools of its own, and answers the model's calls to them, one at a time,
-/// until it returns its result.
+/// A tool that has its result at once never uses it. A tool that needs more from the model opens
+/// its scope: it shows a page, under a name that says what's open, offering tools of its own,
+/// named after it. It answers the model's calls to them, one at a time, until it returns its
+/// result, throws, or continues as another call. The scope lasts exactly as long as the call.
 public struct ToolScope<Call: Sendable>: ~Escapable, ~Copyable {
     let channel: ScopeChannel<Call>
 
@@ -29,10 +30,11 @@ public struct ToolScope<Call: Sendable>: ~Escapable, ~Copyable {
         self.channel = copy channel
     }
 
-    /// Shows the model where the call is, offering what it can call inside it. This answers the
-    /// call that opened the scope.
-    public func show(_ page: ToolPage, offering options: [ScopeOption<Call>]) async {
-        await channel.answer(.shown(page, options.map(\.schema)), options: options)
+    /// Opens the scope as `name`: shows the model where the call is, offering what it can call
+    /// inside it, each by its own name under `name`. This answers the call that opened it. An open
+    /// scope of the same name is shown instead, and this call ends.
+    public func show(_ page: ToolPage, as name: ScopeName, offering options: [ScopeOption<Call>]) async {
+        await channel.answer(.opened(name, page, options.map(\.schema)), options: options)
     }
 
     /// What happens next in the scope: the model calls a tool it offers, or comes back to it in a
@@ -42,6 +44,7 @@ public struct ToolScope<Call: Sendable>: ~Escapable, ~Copyable {
         switch await channel.nextIncoming() {
         case .call(let value): .call(CallToken(value: value, channel: channel))
         case .turn(let turn): .turn(TurnToken(turn: turn, channel: channel))
+        case .childEnded(let name, let result): .childEnded(ChildToken(name: name, result: result, channel: channel))
         case nil: nil
         }
     }
@@ -53,6 +56,9 @@ public enum ScopeEvent<Call: Sendable>: ~Copyable {
     case call(CallToken<Call>)
     /// The model came back to the scope in a new turn: the tool says where things are.
     case turn(TurnToken<Call>)
+    /// A scope it opened inside its own ended, with what it came to: the tool may say what that
+    /// changed.
+    case childEnded(ChildToken<Call>)
 }
 
 /// What opened a scope: a tool call, in a turn.
@@ -83,6 +89,26 @@ public struct TurnToken<Call: Sendable>: ~Copyable {
     }
 }
 
+/// A scope opened inside this one ended, waiting for what that changes here: shown with what the
+/// child came to, or nothing. Not answered, it changes nothing.
+public struct ChildToken<Call: Sendable>: ~Copyable {
+    /// The scope that ended.
+    public let name: ScopeName
+    /// What it came to.
+    public let result: ToolOutput
+    let channel: ScopeChannel<Call>
+
+    /// Shows this scope as it is now, after the child, and what it offers from now on.
+    public consuming func show(_ page: ToolPage, offering options: [ScopeOption<Call>]) async {
+        await channel.answer(.shown(page, options.map(\.schema)), options: options)
+    }
+
+    /// Changes nothing here.
+    public consuming func pass() async {
+        await channel.answer(.passed, options: nil)
+    }
+}
+
 /// One of the model's calls inside a scope, waiting for its answer. Answering uses it up. A call
 /// the tool returns its result after is answered by that result.
 ///
@@ -100,6 +126,13 @@ public struct CallToken<Call: Sendable>: ~Copyable {
     /// Answers this call with an error. Only this call fails; the scope goes on as it was.
     public consuming func fail(_ error: any Error) async {
         await channel.answer(.failed(error), options: nil)
+    }
+
+    /// Answers this call by calling `tool` with `arguments` inside this scope: what it does is the
+    /// answer, and a scope it opens is this one's child, ended before it. When that scope ends,
+    /// this one hears it.
+    public consuming func open(_ tool: any Tool, with arguments: GeneratedContent) async {
+        await channel.answer(.opening(AnyTool(tool), arguments), options: nil)
     }
 }
 
@@ -150,42 +183,49 @@ extension Tool where Call == Never {
 
 // MARK: - The caller's side
 
-/// A tool call running in its scope, held by the scope it was called from. Ending it is how the
-/// call ends: with its result, or cancelled if it's left first. Dropped, it's cancelled.
+/// A tool call running in its scope, held by the scope it was called from, or the root. Ending
+/// it is how the call ends: with its result, or cancelled if it's left first. Dropped, it's
+/// cancelled.
 struct Scope: ~Copyable, Sendable {
-    /// The call that opened it, and its turn: none for a tab restored from the agent's history.
-    let origin: Origin?
-    /// The page it shows, for a call that landed on one: its tab, opened again whenever it's shown.
-    var address: ToolPageAddress?
-    /// The call still working in it; nil once the call has its result.
-    let running: RunningCall?
-    /// The tools the working call offers.
+    /// The call that opened it, and its turn.
+    let origin: Origin
+    /// What's open, as the model reads it: its tools are named after it.
+    let name: ScopeName
+    /// What it showed last: shown again when a call would open it a second time.
+    var page: ToolPage
+    /// The call working in it.
+    let running: RunningCall
+    /// The tools the working call offers, each by its own name.
     var offered: [ToolDefinition]
-    /// The tools its page links to: each called in a scope of its own, inside this one.
-    var links: [AnyTool]
     /// The scopes opened inside it, oldest first.
     var children: [InnerScope] = []
 
-    var tools: [AnyTool] { offered.map(AnyTool.init(offered:)) + links }
+    /// Its tools as the model calls them: each under its name, and ending it without finishing.
+    var tools: [AnyTool] {
+        offered.map { AnyTool(offered: $0, as: name.tool($0.name)) } + [AnyTool(cancelling: name)]
+    }
 
-    /// Cancels it, and every scope inside it, waiting for each call to stop.
+    /// The tool `name` the model called, as the working call knows it: none for one it doesn't
+    /// offer, or for cancelling.
+    func own(_ called: String) -> String? {
+        offered.first { self.name.tool($0.name) == called }?.name
+    }
+
+    /// Whether `called` is its cancelling.
+    func cancels(_ called: String) -> Bool { called == name.tool(Self.cancel) }
+
+    /// Its tool that ends it without finishing, under its name.
+    static let cancel = "cancel"
+
+    /// Cancels it, and every scope inside it first, waiting for each call to stop.
     consuming func end() async {
         for child in children.reversed() {
             if let token = child.take() { await token.end() }
         }
-        if let running { await running.end() }
+        await running.end()
     }
 
-    /// Ends it well, and every scope inside it first: each call's `next()` gives nil, and it
-    /// finishes, rather than being cancelled.
-    consuming func finish() async {
-        for child in children.reversed() {
-            if let token = child.take() { await token.finish() }
-        }
-        if let running { await running.finish() }
-    }
-
-    deinit { running?.task.cancel() }
+    deinit { running.task.cancel() }
 }
 
 /// A scope opened inside another, owned by it: a box, since a noncopyable value can't hold ones
@@ -252,7 +292,8 @@ struct RunningCall: Sendable {
         let event = await answer()
         await end()
         switch event {
-        case .shown(let page, _): return CallReturn(page)
+        case .opened(_, let page, _), .shown(let page, _): return CallReturn(page)
+        case .opening, .passed: throw ScopeCallUnanswered()
         case .finished(let returned): return returned
         case .failed(let error), .ended(let error): throw error
         }
@@ -285,6 +326,8 @@ func call<T: Tool>(_ tool: T, _ input: T.Input, authority: any Authority, origin
 /// What a scope answers its caller with: to the call that opened it, a call made in it, or a new
 /// turn.
 enum ScopeAnswer: Sendable {
+    /// The scope opened, as this name, showing this page, offering these tools.
+    case opened(ScopeName, ToolPage, [ToolDefinition])
     /// A page: the scope is open, offering these tools.
     case shown(ToolPage, [ToolDefinition])
     /// The call it answered failed; the scope is open as it was.
@@ -293,6 +336,10 @@ enum ScopeAnswer: Sendable {
     case finished(CallReturn)
     /// The scope ended with an error, or was cancelled.
     case ended(any Error)
+    /// The call it answered is a call of this tool, inside the scope.
+    case opening(AnyTool, GeneratedContent)
+    /// A child ended, and it changes nothing here.
+    case passed
 }
 
 /// The tool went on without answering a call the model made in its scope.
@@ -308,6 +355,8 @@ protocol OpenScope: Actor {
     func call(_ name: String, arguments: GeneratedContent) async -> ScopeAnswer
     /// The model comes back to it in a new turn: its page for the turn's start, if it shows one.
     func enter(_ turn: TurnID) async -> ScopeAnswer
+    /// A scope opened inside it ended, with what it came to.
+    func childEnded(_ name: ScopeName, result: ToolOutput) async -> ScopeAnswer
     /// The model left it, or answered: its calls end.
     func end()
 }
@@ -318,6 +367,7 @@ actor ScopeChannel<Call: Sendable>: OpenScope {
     enum Incoming: Sendable {
         case call(Call)
         case turn(TurnID)
+        case childEnded(ScopeName, ToolOutput)
     }
 
     nonisolated let origin: Origin
@@ -379,6 +429,11 @@ actor ScopeChannel<Call: Sendable>: OpenScope {
     func enter(_ turn: TurnID) async -> ScopeAnswer {
         guard !ended else { return .failed(ScopeCallUnanswered()) }
         return await send(.turn(turn))
+    }
+
+    func childEnded(_ name: ScopeName, result: ToolOutput) async -> ScopeAnswer {
+        guard !ended else { return .passed }
+        return await send(.childEnded(name, result))
     }
 
     /// Hands the tool what happened, and waits for its answer.

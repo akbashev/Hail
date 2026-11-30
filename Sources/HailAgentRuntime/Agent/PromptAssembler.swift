@@ -72,9 +72,8 @@ extension PromptContext {
 public typealias PromptAssembler = @Sendable (PromptContext) -> PreparedRequest
 
 /// Hail's standard prompt assembly function: the agent's history as the model sees it. Earlier
-/// turns show what was said and answered, and where their work led: each page's address, at the
-/// call that last landed on it, for the model to open again. The turn being worked on is shown
-/// whole. A configured context compactor replaces earlier turns with a summary when the window
+/// turns show what was said and answered, and the work still open: each open scope's page, at
+/// the call that showed it last. The turn being worked on is shown whole. A configured context compactor replaces earlier turns with a summary when the window
 /// needs it.
 public let assembleStandardPrompt: PromptAssembler = { context in
     let isInteractiveSession =
@@ -84,10 +83,11 @@ public let assembleStandardPrompt: PromptAssembler = { context in
         ? buildChatPrefix(context: context)
         : buildContextPrefix(context: context)
     let history = context.history
-    let shown = Landings(in: history)
+    let shown = OpenScopePages(in: history)
     return PreparedRequest(
         prefix: prefix,
         history: (history.earlier?.kept ?? []).map { inputEntry($0.input) }
+            + carriedPages(history).flatMap { shownEntries($0) }
             + history.closed.enumerated().flatMap { closedTurnEntries($1, shown.in(turn: $0)) },
         openTurn: history.open.map {
             turnEntries(input: $0.input, steps: $0.steps, shown.in(turn: history.closed.count))
@@ -95,38 +95,41 @@ public let assembleStandardPrompt: PromptAssembler = { context in
     )
 }
 
-/// The calls that last landed on each page, found by their place in the history, since a model may
-/// reuse call IDs: an earlier turn keeps them, to show where its work led.
-struct Landings {
+/// The calls that showed each scope still open last, found by their place in the history, since
+/// a model may reuse call IDs: an earlier turn keeps them, to show the work still open.
+struct OpenScopePages {
     /// A step's place: its turn, counting the open one last, and its index in the turn.
     struct Place: Hashable {
         let turn: Int
         let step: Int
     }
 
-    /// The results that last landed on a page, and the calls they answer.
+    /// The results that showed an open scope last, and the calls they answer.
     private let places: Set<Place>
 
     init(in history: AgentHistory) {
         let turns = history.closed.map(\.steps) + (history.open.map { [$0.steps] } ?? [])
-        let landings = turns.enumerated().flatMap { turn, steps in
-            steps.enumerated().compactMap { step, value in
-                value.landed.map { (address: $0, place: Place(turn: turn, step: step)) }
+        // In order: each scope's latest page, and none for a scope that ended after it.
+        var latest: [ScopeName: Place] = [:]
+        for (turn, steps) in turns.enumerated() {
+            for (step, value) in steps.enumerated() {
+                guard let mark = value.scope else { continue }
+                for ended in mark.ended { latest[ended] = nil }
+                if let shown = mark.shown { latest[shown] = Place(turn: turn, step: step) }
             }
         }
-        let latest = Dictionary(landings.map { ($0.address, $0.place) }) { _, later in later }.values
         // Each result's call: the nearest call before it, in its turn, with its ID.
-        let calls = latest.compactMap { place -> Place? in
+        let calls = latest.values.compactMap { place -> Place? in
             guard case .resulted(let result, _) = turns[place.turn][place.step] else { return nil }
             let call = turns[place.turn][..<place.step].lastIndex {
                 if case .called(let call, _) = $0 { call.id == result.toolCallID } else { false }
             }
             return call.map { Place(turn: place.turn, step: $0) }
         }
-        places = Set(latest).union(calls)
+        places = Set(latest.values).union(calls)
     }
 
-    /// The landings in one turn, by step.
+    /// The open scopes' pages in one turn, by step.
     func `in`(turn: Int) -> InTurn {
         InTurn(steps: Set(places.filter { $0.turn == turn }.map(\.step)))
     }
@@ -134,9 +137,30 @@ struct Landings {
     struct InTurn {
         let steps: Set<Int>
 
-        /// Whether the step is a call that last landed on a page, or its result.
+        /// Whether the step showed an open scope's page last, or is the call it answers.
         func shows(_ step: Int) -> Bool { steps.contains(step) }
     }
+}
+
+/// The pages of scopes still open whose work was folded into the summary, as the model saw them,
+/// while no later turn shows them again.
+func carriedPages(_ history: AgentHistory) -> [AgentHistory.Shown] {
+    let open = Set(history.openScopes.map(\.name))
+    let turns = history.closed.map(\.steps) + (history.open.map { [$0.steps] } ?? [])
+    let shownLater = Set(turns.flatMap { $0.compactMap { $0.scope?.shown } })
+    return (history.earlier?.carried ?? []).compactMap { carried in
+        guard open.contains(carried.name), !shownLater.contains(carried.name) else { return nil }
+        return carried.latest
+    }
+}
+
+/// A call that showed a scope's page, and its result, as the model saw them.
+func shownEntries(_ shown: AgentHistory.Shown) -> [Transcript.Entry] {
+    [
+        .toolCalls(.init([transcriptToolCall(shown.call)])),
+        .toolOutput(
+            .init(id: shown.result.toolCallID, toolName: shown.result.name, segments: resultSegments(shown.result))),
+    ]
 }
 
 func inputEntry(_ input: AgentHistory.Input) -> Transcript.Entry {
@@ -144,7 +168,8 @@ func inputEntry(_ input: AgentHistory.Input) -> Transcript.Entry {
 }
 
 /// A turn as the model sees it: what was said, then each call and its result.
-func turnEntries(input: AgentHistory.Input, steps: [AgentHistory.Step], _ shown: Landings.InTurn) -> [Transcript.Entry]
+func turnEntries(input: AgentHistory.Input, steps: [AgentHistory.Step], _ shown: OpenScopePages.InTurn) -> [Transcript
+    .Entry]
 {
     [inputEntry(input)]
         + steps.map { step in
@@ -159,15 +184,14 @@ func turnEntries(input: AgentHistory.Input, steps: [AgentHistory.Step], _ shown:
         }
 }
 
-/// A call's result as the model reads it later: what it did, and the page it landed on, by
-/// address, to open again.
+/// A call's result as the model reads it later: what it did, as it read it then.
 func resultSegments(_ result: ToolResult) -> [Transcript.Segment] {
-    result.output.transcriptSegments + (result.landed.map { [.text(.init(content: "→ \($0)"))] } ?? [])
+    result.output.transcriptSegments
 }
 
-/// A closed turn: what was said, the calls that show an open tab, and its answer. A failed,
+/// A closed turn: what was said, the calls that show an open scope's page, and its answer. A failed,
 /// cancelled or interrupted turn has no answer: the model never sees its own failures.
-func closedTurnEntries(_ turn: AgentHistory.ClosedTurn, _ shown: Landings.InTurn) -> [Transcript.Entry] {
+func closedTurnEntries(_ turn: AgentHistory.ClosedTurn, _ shown: OpenScopePages.InTurn) -> [Transcript.Entry] {
     let answer: [Transcript.Entry] =
         switch turn.outcome {
         case .replied(let reply): [.response(.init(assetIDs: [], segments: transcriptSegments(reply.content)))]

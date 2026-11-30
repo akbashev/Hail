@@ -99,43 +99,53 @@ public enum ToolOutput: Codable, Sendable, Equatable {
     }
 }
 
-/// What a call gives back: what it did, and what comes next: the tools it links to, or the page it
-/// landed on. The result is kept in the agent's history; a page never is, only its address.
+/// What a call gives back: what it did, as the agent's history keeps it, or the call it continues
+/// as: a call that ends by choosing another, such as a menu, ends as that call does.
 public struct CallReturn: Sendable {
     public let result: ToolOutput
-    public let next: Next
+    /// The call it continues as, at its place: what that call does is what this one did.
+    public let continuation: Continuation?
     /// Tools of the root, offered from the next call on, each in place of the root's tool of its
     /// name or beside them: a call that changes what there is, such as what a tool chooses from,
     /// offers it again as it is now.
     public private(set) var offered: [any Tool] = []
 
-    public enum Next: Sendable {
-        /// Tools the model can call next, offered beside the result.
-        case links([any Tool])
-        /// The page the call landed on: opened by its host, now and whenever its tab is shown.
-        case page(ToolPageAddress)
+    /// Another call, made in place of the one that returns it.
+    public struct Continuation: Sendable {
+        let tool: AnyTool
+        let arguments: GeneratedContent
     }
 
-    public init(_ result: ToolOutput, next: Next = .links([])) {
+    public init(_ result: ToolOutput) {
         self.result = result
-        self.next = next
+        self.continuation = nil
     }
 
-    public static func text(_ text: String, links: [any Tool] = []) -> CallReturn {
-        CallReturn(.text(text), next: .links(links))
+    public static func text(_ text: String) -> CallReturn {
+        CallReturn(ToolOutput.text(text))
     }
 
-    public static func data(_ data: ToolData, links: [any Tool] = []) -> CallReturn {
-        CallReturn(.data(data), next: .links(links))
+    public static func data(_ data: ToolData) -> CallReturn {
+        CallReturn(ToolOutput.data(data))
     }
 
-    public static func text(_ text: String, landing address: ToolPageAddress) -> CallReturn {
-        CallReturn(.text(text), next: .page(address))
-    }
-
-    /// A page shown as a result: its content, and its links.
+    /// What a page shows, as a result.
     public init(_ page: ToolPage) {
-        self.init(page.output, next: .links(page.links))
+        self.init(page.output)
+    }
+
+    /// The call ends as `tool`, called with `arguments`, does.
+    public static func continuing(as tool: any Tool, with arguments: GeneratedContent) -> CallReturn {
+        continuing(as: AnyTool(tool), with: arguments)
+    }
+
+    static func continuing(as tool: AnyTool, with arguments: GeneratedContent) -> CallReturn {
+        CallReturn(continuation: Continuation(tool: tool, arguments: arguments))
+    }
+
+    private init(continuation: Continuation) {
+        self.result = .text("")
+        self.continuation = continuation
     }
 
     /// This result, offering `tools` at the root from the next call on.
@@ -224,29 +234,60 @@ extension Tool {
 }
 
 /// Tools that belong together, such as the weather's current, hourly and daily: a `@Tool` with
-/// commands, or tools a host gathers. A group is a page: what it's for is its text, its tools are
-/// its links, and a link to it is what the model starts from.
-public struct ToolGroup: ToolPages {
+/// commands, or tools a host gathers. A group is a menu: the root offers it by what it's for, in a
+/// sentence; calling it shows the rest and offers its tools, and choosing one is the call, made in
+/// its place.
+public struct ToolGroup: Tool {
+    public typealias Input = EmptyToolInput
+    public typealias Call = Choice
+
     public let name: String
-    public let description: String
+    /// What it's for, whole: the menu shows it.
+    public let purpose: String
     public let tools: [any Tool]
 
     public init(name: String, description: String, tools: [any Tool]) {
         self.name = name
-        self.description = description
+        self.purpose = description
         self.tools = tools
     }
 
-    public var address: ToolPageAddress { ToolPageAddress(rawValue: name) }
+    /// The first sentence of what it's for: the rest is on its menu.
+    public var description: String { Self.firstSentence(of: purpose) }
 
-    /// The link to it: its name, and the first sentence of what it's for. The rest is on its page.
-    public var link: ToolPageLink {
-        ToolPageLink(name: name, describedBy: description, address: address)
+    /// One of its tools, chosen, with the arguments it's called with.
+    public struct Choice: Sendable {
+        let tool: AnyTool
+        let arguments: GeneratedContent
     }
 
-    public func open(_ address: ToolPageAddress) async throws(ToolPageUnavailable) -> ToolPage {
-        guard address == self.address else { throw .gone }
-        return ToolPage(.text(description), links: tools)
+    public func effect(for input: EmptyToolInput) throws -> MenuEffect { MenuEffect() }
+
+    public func run(
+        _ input: EmptyToolInput, in scope: borrowing ToolScope<Choice>, token: borrowing EffectToken<MenuEffect>
+    ) async throws -> CallReturn {
+        let options = tools.map { tool in
+            let erased = AnyTool(tool)
+            let schema = erased.schema
+            // Its own name, under the menu's: the menu's name is already the scope's.
+            let own = schema.name.hasPrefix(name + "_") ? String(schema.name.dropFirst(name.count + 1)) : schema.name
+            return ScopeOption<Choice>(
+                ToolDefinition(name: own, description: schema.description, parameters: schema.parameters)
+            ) { Choice(tool: erased, arguments: $0) }
+        }
+        await scope.show(.text(purpose), as: ScopeName(name), offering: options)
+        while let event = await scope.next() {
+            switch consume event {
+            case .call(let call):
+                let choice = call.value
+                return .continuing(as: choice.tool, with: choice.arguments)
+            case .turn(let turn):
+                await turn.show(.text(purpose), offering: options)
+            case .childEnded(let child):
+                await child.pass()
+            }
+        }
+        throw CancellationError()
     }
 
     /// Up to and including the first full stop that ends a sentence, or all of it.
@@ -276,14 +317,26 @@ public struct AnyTool: Sendable {
         }
     }
 
-    /// A tool a scope offers, as the model sees it: the scope answers its calls, so it never
-    /// starts one of its own.
-    init(offered schema: ToolDefinition) {
-        self.name = schema.name
+    /// A tool a scope offers, as the model sees it, by `name`: the scope answers its calls, so it
+    /// never starts one of its own.
+    init(offered schema: ToolDefinition, as name: String) {
+        self.name = name
         self.description = schema.description
-        self.schema = schema
+        self.schema = ToolDefinition(name: name, description: schema.description, parameters: schema.parameters)
         self._call = { _, _, _ in
-            throw ToolError.notConfigured("\(schema.name) is answered by the scope that offers it")
+            throw ToolError.notConfigured("\(name) is answered by the scope that offers it")
+        }
+    }
+
+    /// The tool that ends the scope `name` without finishing it: the session ends it.
+    init(cancelling name: ScopeName) {
+        let called = name.tool(Scope.cancel)
+        self.name = called
+        self.description = "Ends \(name) without finishing it."
+        self.schema = ToolDefinition(
+            name: called, description: description, parameters: EmptyToolInput.generationSchema)
+        self._call = { _, _, _ in
+            throw ToolError.notConfigured("\(called) is answered by the session")
         }
     }
 

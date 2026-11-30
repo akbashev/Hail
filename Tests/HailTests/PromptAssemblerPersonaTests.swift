@@ -55,6 +55,16 @@ struct PromptAssemblyPersonaTests {
         )
     }
 
+    private func context(_ history: AgentHistory) throws -> PromptContext {
+        PromptContext(
+            agentID: AgentID(role: Role("conversation"), contextID: .chat),
+            definition: try definition(),
+            modelConfiguration: testModelConfiguration,
+            history: history,
+            contextManifest: ContextManifest(items: [])
+        )
+    }
+
     private func received(_ text: String) -> AgentHistory.Event {
         .received(input(text), turn: TurnID())
     }
@@ -96,24 +106,77 @@ struct PromptAssemblyPersonaTests {
         #expect(request.history.map(text(in:)) == ["weather?", "sunny"])
     }
 
-    @Test("an earlier turn keeps the call that last landed on each page, with its address")
-    func earlierTurnKeepsItsLastLandings() throws {
-        let address = ToolPageAddress(rawValue: "weather")
-        let landing = { (id: String, did: String) -> [AgentHistory.Event] in
+    @Test("an earlier turn keeps the page each scope still open showed last, at its call, and none of an ended one")
+    func earlierTurnKeepsOpenScopesPages() throws {
+        let call = { (id: String, did: String, mark: ScopeMark) -> [AgentHistory.Event] in
             [
-                .called(ToolCall(id: id, name: "getWeather", arguments: GeneratedContent(properties: [:])), at: Date()),
-                .resulted(
-                    ToolResult(toolCallID: id, name: "getWeather", output: .text(did), landed: address), at: Date()),
+                .called(ToolCall(id: id, name: "change", arguments: GeneratedContent(properties: [:])), at: Date()),
+                .resulted(ToolResult(toolCallID: id, name: "change", output: .text(did), scope: mark), at: Date()),
             ]
         }
+        let weather = ScopeName("weather")
+        let list = ScopeName("list")
         // The same call ID twice, as a model may reuse one: the place decides, not the ID.
         let request = assembleStandardPrompt(
             try context(
-                [received("weather?")] + landing("1", "checked") + landing("1", "checked again") + [
-                    replied(GeneratedContent("done"))
-                ]))
+                [received("weather?")]
+                    + call("1", "weather page", ScopeMark(shown: weather))
+                    + call("1", "weather page again", ScopeMark(shown: weather))
+                    + call("2", "list page", ScopeMark(shown: list))
+                    + call("3", "list made", ScopeMark(ended: [list]))
+                    + [replied(GeneratedContent("done"))]))
 
-        #expect(request.history.map(text(in:)) == ["weather?", "", "checked again\n→ weather", "done"])
+        #expect(request.history.map(text(in:)) == ["weather?", "", "weather page again", "done"])
+    }
+
+    @Test(
+        "a scope still open whose work is folded is carried beside the summary: its page is shown, and its call opens it again"
+    )
+    func foldedScopesAreCarried() throws {
+        let first = TurnID()
+        let change = ToolCall(id: "1", name: "change", arguments: GeneratedContent(properties: [:]))
+        let save = ToolCall(id: "2", name: "a_save", arguments: GeneratedContent(properties: [:]))
+        let events: [AgentHistory.Event] = [
+            .received(input("change a"), turn: first),
+            .called(change, at: Date()),
+            .resulted(
+                ToolResult(
+                    toolCallID: "1", name: "change", output: .text("a, first"), scope: ScopeMark(shown: ScopeName("a"))),
+                at: Date()),
+            .called(save, at: Date()),
+            .resulted(
+                ToolResult(
+                    toolCallID: "2", name: "a_save", output: .text("a, not saved"),
+                    scope: ScopeMark(shown: ScopeName("a"))),
+                at: Date()),
+            replied(GeneratedContent("working on it")),
+        ]
+        let history = try events.reduce(AgentHistory()) { try $0.applying($1) }
+            .folding(through: .after(first), kept: .all)
+            .summarized(by: AgentHistory.Summary(context: GeneratedContent("summary"), report: GeneratedContent("")))
+            .applying(received("and now?"))
+
+        #expect(history.openScopes.map(\.call) == [change])
+        let request = assembleStandardPrompt(try context(history))
+        #expect(request.history.map(text(in:)) == ["change a", "", "a, not saved"])
+
+        // Shown again in a later turn: that page is the one kept, and the carried one isn't shown.
+        let shownAgain =
+            try history
+            .applying(.called(save, at: Date()))
+            .applying(
+                .resulted(
+                    ToolResult(
+                        toolCallID: "2", name: "a_save", output: .text("a, later"),
+                        scope: ScopeMark(shown: ScopeName("a"))),
+                    at: Date())
+            )
+            .applying(replied(GeneratedContent("still on it")))
+            .applying(received("next"))
+        #expect(
+            assembleStandardPrompt(try context(shownAgain)).history.map(text(in:)) == [
+                "change a", "and now?", "", "a, later", "still on it",
+            ])
     }
 
     @Test("the open turn is whole and last")

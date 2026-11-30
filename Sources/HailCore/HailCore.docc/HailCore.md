@@ -62,7 +62,8 @@ Depend on `HailCore` alone to describe agents, tools and effects without the dis
 - ``TurnTools``
 - ``ToolScope``
 - ``ToolPage``
-- ``ToolPages``
+- ``ScopeName``
+- ``ToolGroup``
 - ``CallReturn``
 - ``ToolDefinition``
 - ``FileTool``

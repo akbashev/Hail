@@ -207,6 +207,8 @@ struct ToolRegistryTests {
                     case .make:
                         return .text("Made: \(names.joined(separator: ", "))")
                     }
+                case .childEnded(let child):
+                    await child.pass()
                 }
             }
             throw CancellationError()
@@ -308,6 +310,8 @@ struct ToolRegistryTests {
                     case .make:
                         return .text("Made: \(names.joined(separator: ", "))")
                     }
+                case .childEnded(let child):
+                    await child.pass()
                 }
             }
             throw CancellationError()

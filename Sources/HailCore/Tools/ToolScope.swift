@@ -44,6 +44,7 @@ public struct ToolScope<Call: Sendable>: ~Escapable, ~Copyable {
         switch await channel.nextIncoming() {
         case .call(let value): .call(CallToken(value: value, channel: channel))
         case .turn(let turn): .turn(TurnToken(turn: turn, channel: channel))
+        case .childEnded(let name, let result): .childEnded(ChildToken(name: name, result: result, channel: channel))
         case nil: nil
         }
     }
@@ -55,6 +56,9 @@ public enum ScopeEvent<Call: Sendable>: ~Copyable {
     case call(CallToken<Call>)
     /// The model came back to the scope in a new turn: the tool says where things are.
     case turn(TurnToken<Call>)
+    /// A scope it opened inside its own ended, with what it came to: the tool may say what that
+    /// changed.
+    case childEnded(ChildToken<Call>)
 }
 
 /// What opened a scope: a tool call, in a turn.
@@ -85,6 +89,26 @@ public struct TurnToken<Call: Sendable>: ~Copyable {
     }
 }
 
+/// A scope opened inside this one ended, waiting for what that changes here: shown with what the
+/// child came to, or nothing. Not answered, it changes nothing.
+public struct ChildToken<Call: Sendable>: ~Copyable {
+    /// The scope that ended.
+    public let name: ScopeName
+    /// What it came to.
+    public let result: ToolOutput
+    let channel: ScopeChannel<Call>
+
+    /// Shows this scope as it is now, after the child, and what it offers from now on.
+    public consuming func show(_ page: ToolPage, offering options: [ScopeOption<Call>]) async {
+        await channel.answer(.shown(page, options.map(\.schema)), options: options)
+    }
+
+    /// Changes nothing here.
+    public consuming func pass() async {
+        await channel.answer(.passed, options: nil)
+    }
+}
+
 /// One of the model's calls inside a scope, waiting for its answer. Answering uses it up. A call
 /// the tool returns its result after is answered by that result.
 ///
@@ -102,6 +126,13 @@ public struct CallToken<Call: Sendable>: ~Copyable {
     /// Answers this call with an error. Only this call fails; the scope goes on as it was.
     public consuming func fail(_ error: any Error) async {
         await channel.answer(.failed(error), options: nil)
+    }
+
+    /// Answers this call by calling `tool` with `arguments` inside this scope: what it does is the
+    /// answer, and a scope it opens is this one's child, ended before it. When that scope ends,
+    /// this one hears it.
+    public consuming func open(_ tool: any Tool, with arguments: GeneratedContent) async {
+        await channel.answer(.opening(AnyTool(tool), arguments), options: nil)
     }
 }
 
@@ -262,6 +293,7 @@ struct RunningCall: Sendable {
         await end()
         switch event {
         case .opened(_, let page, _), .shown(let page, _): return CallReturn(page)
+        case .opening, .passed: throw ScopeCallUnanswered()
         case .finished(let returned): return returned
         case .failed(let error), .ended(let error): throw error
         }
@@ -304,6 +336,10 @@ enum ScopeAnswer: Sendable {
     case finished(CallReturn)
     /// The scope ended with an error, or was cancelled.
     case ended(any Error)
+    /// The call it answered is a call of this tool, inside the scope.
+    case opening(AnyTool, GeneratedContent)
+    /// A child ended, and it changes nothing here.
+    case passed
 }
 
 /// The tool went on without answering a call the model made in its scope.
@@ -319,6 +355,8 @@ protocol OpenScope: Actor {
     func call(_ name: String, arguments: GeneratedContent) async -> ScopeAnswer
     /// The model comes back to it in a new turn: its page for the turn's start, if it shows one.
     func enter(_ turn: TurnID) async -> ScopeAnswer
+    /// A scope opened inside it ended, with what it came to.
+    func childEnded(_ name: ScopeName, result: ToolOutput) async -> ScopeAnswer
     /// The model left it, or answered: its calls end.
     func end()
 }
@@ -329,6 +367,7 @@ actor ScopeChannel<Call: Sendable>: OpenScope {
     enum Incoming: Sendable {
         case call(Call)
         case turn(TurnID)
+        case childEnded(ScopeName, ToolOutput)
     }
 
     nonisolated let origin: Origin
@@ -390,6 +429,11 @@ actor ScopeChannel<Call: Sendable>: OpenScope {
     func enter(_ turn: TurnID) async -> ScopeAnswer {
         guard !ended else { return .failed(ScopeCallUnanswered()) }
         return await send(.turn(turn))
+    }
+
+    func childEnded(_ name: ScopeName, result: ToolOutput) async -> ScopeAnswer {
+        guard !ended else { return .passed }
+        return await send(.childEnded(name, result))
     }
 
     /// Hands the tool what happened, and waits for its answer.

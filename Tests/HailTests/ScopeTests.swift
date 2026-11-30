@@ -47,6 +47,8 @@ struct ScopeTests {
                     }
                 case .turn(let turn):
                     await turn.show(.text("changing \(input.subject), again"), offering: options)
+                case .childEnded(let child):
+                    await child.pass()
                 }
             }
             cancelled?.raise()
@@ -221,5 +223,76 @@ struct ScopeTests {
         ) async throws -> CallReturn {
             .text("did \(name)")
         }
+    }
+
+    /// A plan that needs a change made first: asking for it opens the change inside the plan,
+    /// and the plan hears what it came to.
+    struct Plan: HailCore.Tool {
+        typealias Input = EmptyToolInput
+        enum Call: Sendable { case needs, done }
+
+        var name: String { "plan" }
+        var description: String { "Plans something." }
+
+        func effect(for input: EmptyToolInput) throws -> ClockEffect { ClockEffect() }
+
+        func run(
+            _ input: EmptyToolInput, in scope: borrowing ToolScope<Call>, token: borrowing EffectToken<ClockEffect>
+        )
+            async throws -> CallReturn
+        {
+            let options = [
+                ScopeOption<Call>(name: "needs_a", description: "Changes a first.", input: EmptyToolInput.self) {
+                    _ in .needs
+                },
+                ScopeOption<Call>(name: "done", description: "Finishes the plan.", input: EmptyToolInput.self) {
+                    _ in .done
+                },
+            ]
+            await scope.show(.text("planning"), as: ScopeName("plan"), offering: options)
+            while let event = await scope.next() {
+                switch consume event {
+                case .call(let call):
+                    let value = call.value
+                    switch value {
+                    case .needs: await call.open(Change(), with: GeneratedContent(properties: ["subject": "a"]))
+                    case .done: return .text("planned")
+                    }
+                case .turn(let turn):
+                    await turn.show(.text("planning"), offering: options)
+                case .childEnded(let child):
+                    let said = "planning, with \(child.name): \(child.result.textRepresentation)"
+                    await child.show(.text(said), offering: options)
+                }
+            }
+            throw CancellationError()
+        }
+    }
+
+    @Test("a scope's tool can open a scope inside it: the plan hears what that came to when it ends")
+    func childScopes() async throws {
+        var session = session([Plan()])
+        _ = try await call(&session, "1", "plan")
+        let child = try await call(&session, "2", "plan_needs_a")
+
+        #expect(child.scope == ScopeMark(shown: ScopeName("a")))
+        #expect(
+            session.schemas().map(\.name) == ["plan", "plan_needs_a", "plan_done", "plan_cancel", "a_save", "a_cancel"])
+
+        let saved = try await call(&session, "3", "a_save", ("text", "ok"))
+        #expect(saved.output.textRepresentation.hasPrefix("saved a\n\nplanning, with a: saved a"))
+        #expect(saved.scope == ScopeMark(shown: ScopeName("plan"), ended: [ScopeName("a")]))
+        #expect(session.schemas().map(\.name) == ["plan", "plan_needs_a", "plan_done", "plan_cancel"])
+    }
+
+    @Test("a scope that ends ends the scopes inside it first: what they did stays done")
+    func endingAParentEndsItsChildren() async throws {
+        var session = session([Plan()])
+        _ = try await call(&session, "1", "plan")
+        _ = try await call(&session, "2", "plan_needs_a")
+
+        let ended = try await call(&session, "3", "plan_cancel")
+        #expect(ended.scope == ScopeMark(ended: [ScopeName("plan"), ScopeName("a")]))
+        #expect(session.schemas().map(\.name) == ["plan"])
     }
 }

@@ -283,6 +283,8 @@ public struct ToolGroup: Tool {
                 return .continuing(as: choice.tool, with: choice.arguments)
             case .turn(let turn):
                 await turn.show(.text(purpose), offering: options)
+            case .childEnded(let child):
+                await child.pass()
             }
         }
         throw CancellationError()

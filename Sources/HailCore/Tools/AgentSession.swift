@@ -90,7 +90,7 @@ public struct AgentSession: ~Copyable, Sendable {
                 arrivals.append(Arrival(call: origin.call, output: returned.result))
             case .ended:
                 await remove(entry.scope, from: entry.parent)
-            case .failed, nil:
+            case .failed, .opening, .passed, nil:
                 continue
             }
         }
@@ -212,7 +212,7 @@ public struct AgentSession: ~Copyable, Sendable {
             return try await start(call, tool, with: call.arguments, under: .root)
         }
         if let owner = entries.first(where: { $0.scope.read { $0.cancels(call.name) } ?? false }) {
-            return await cancel(call, owner.scope, under: owner.parent)
+            return try await cancel(call, owner.scope, under: owner.parent)
         }
         for entry in entries {
             guard let own = entry.scope.read({ $0.own(call.name) }) ?? nil,
@@ -262,6 +262,10 @@ public struct AgentSession: ~Copyable, Sendable {
         case .failed(let error), .ended(let error):
             await running.end()
             return try failed(call, error, ending: ending)
+        case .opening, .passed:
+            // Nothing was called in it yet, to answer.
+            await running.end()
+            return try failed(call, ScopeCallUnanswered(), ending: ending)
         }
     }
 
@@ -281,24 +285,86 @@ public struct AgentSession: ~Copyable, Sendable {
         case .failed(let error):
             // The scope goes on as it was.
             return try failed(call, error)
+        case .passed:
+            return try failed(call, ScopeCallUnanswered())
+        case .opening(let tool, let arguments):
+            // A call made inside it: a scope it opens is its child.
+            return try await start(call, tool, with: arguments, under: .scope(scope))
         case .finished(let returned):
             let ending = names(in: scope)
             await remove(scope, from: parent)
-            return try await finished(call, returned, under: parent, ending: ending)
+            let execution = try await finished(call, returned, under: parent, ending: ending)
+            return try await told(parent, call, ending, execution)
         case .ended(let error):
             let ending = names(in: scope)
             await remove(scope, from: parent)
-            return try failed(call, error, ending: ending)
+            return try await told(parent, call, ending, try failed(call, error, ending: ending))
         }
     }
 
+    /// `ending`, which was inside `parent`, ended as `execution` says: the scope it was in hears
+    /// it, and what that scope shows now, or how it ends in turn, joins the answer.
+    private mutating func told(
+        _ parent: Parent, _ call: ToolCall, _ ending: [ScopeName], _ execution: ToolExecution
+    ) async throws(AgentRuntimeError) -> ToolExecution {
+        guard case .scope(let scope) = parent, let name = ending.first,
+            let running = scope.read({ $0.running })
+        else { return execution }
+        let above = entries.first { $0.scope === scope }?.parent ?? .root
+        switch await running.channel.childEnded(name, result: execution.result.output) {
+        case .shown(let page, let offered), .opened(_, let page, let offered):
+            let updated: (name: ScopeName, tools: [AnyTool])? = scope.modify { (token: inout Scope) in
+                token.page = page
+                token.offered = offered
+                return (token.name, token.tools)
+            }
+            guard let updated else { return execution }
+            return joined(execution, shown(call, page, as: updated.name, offering: updated.tools))
+        case .finished(let returned):
+            let closing = names(in: scope)
+            await remove(scope, from: above)
+            let after = try await finished(call, returned, under: above, ending: closing)
+            return joined(execution, try await told(above, call, closing, after))
+        case .ended(let error):
+            let closing = names(in: scope)
+            await remove(scope, from: above)
+            return joined(execution, try await told(above, call, closing, try failed(call, error, ending: closing)))
+        case .failed, .passed, .opening:
+            return execution
+        }
+    }
+
+    /// One call's answer, then what it led to: read one after the other, every scope either ended
+    /// ended, and the page shown last, shown.
+    private func joined(_ first: ToolExecution, _ then: ToolExecution) -> ToolExecution {
+        let output = ToolOutput.text(
+            [first.result.output.textRepresentation, then.result.output.textRepresentation]
+                .filter { !$0.isEmpty }.joined(separator: "\n\n"))
+        let mark = ScopeMark(
+            shown: then.result.scope?.shown ?? first.result.scope?.shown,
+            ended: (first.result.scope?.ended ?? []) + (then.result.scope?.ended ?? []))
+        return ToolExecution(
+            result: result(
+                call(of: first.result), output, scope: mark,
+                failed: first.result.failureKind ?? then.result.failureKind))
+    }
+
+    /// The call a result answers, as far as a result says.
+    private func call(of result: ToolResult) -> ToolCall {
+        ToolCall(id: result.toolCallID, name: result.name, arguments: GeneratedContent(properties: [:]))
+    }
+
     /// The model ends `scope` without finishing it: it's cancelled, and the scopes inside it first.
-    private mutating func cancel(_ call: ToolCall, _ scope: InnerScope, under parent: Parent) async -> ToolExecution {
+    /// The scope it was in hears it.
+    private mutating func cancel(_ call: ToolCall, _ scope: InnerScope, under parent: Parent)
+        async throws(AgentRuntimeError) -> ToolExecution
+    {
         let ending = names(in: scope)
         let name = scope.read { $0.name }
         await remove(scope, from: parent)
         let said = name.map { "Ended \($0) without finishing it." } ?? "Ended."
-        return ToolExecution(result: result(call, .text(said), scope: ScopeMark(ended: ending)))
+        let execution = ToolExecution(result: result(call, .text(said), scope: ScopeMark(ended: ending)))
+        return try await told(parent, call, ending, execution)
     }
 
     /// A call's result, under `parent`: what it did, or what the call it continues as does, made

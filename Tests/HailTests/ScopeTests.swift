@@ -295,4 +295,55 @@ struct ScopeTests {
         #expect(ended.scope == ScopeMark(ended: [ScopeName("plan"), ScopeName("a")]))
         #expect(session.schemas().map(\.name) == ["plan"])
     }
+
+    @Test(
+        "when the agent starts again, the scopes that were open open again, by their calls, each child inside its scope"
+    )
+    func scopesOpenAgain() async throws {
+        let plan = ToolCall(id: "1", name: "plan", arguments: GeneratedContent(properties: [:]))
+        let needs = ToolCall(id: "2", name: "plan_needs_a", arguments: GeneratedContent(properties: [:]))
+        let other = ToolCall(id: "3", name: "change", arguments: GeneratedContent(properties: ["subject": "b"]))
+        var session = session([Plan()])
+
+        let ended = try await session.reopen([
+            (ScopeName("plan"), plan), (ScopeName("a"), needs), (ScopeName("b"), other),
+        ])
+
+        // `change` isn't offered any more: b couldn't open again, and is ended.
+        #expect(ended.map(\.name) == [ScopeName("b")])
+        #expect(
+            session.schemas().map(\.name) == ["plan", "plan_needs_a", "plan_done", "plan_cancel", "a_save", "a_cancel"])
+        let arrivals = await session.begin(TurnID())
+        #expect(
+            arrivals.map(\.what) == [
+                .openedAgain(ScopeName("plan")), .openedAgain(ScopeName("a")), .ended(ScopeName("b")),
+            ])
+        #expect(
+            arrivals[1].words.hasPrefix(
+                "a was open when you started again, and is open again, as it is now: changing a"))
+    }
+
+    @Test("the history says which scopes are still open, with the call that opened each, in order")
+    func historyKnowsTheOpenScopes() throws {
+        func call(_ id: String, _ name: String) -> ToolCall {
+            ToolCall(id: id, name: name, arguments: GeneratedContent(properties: [:]))
+        }
+        func step(_ id: String, _ name: String, _ mark: ScopeMark) -> [AgentHistory.Event] {
+            [
+                .called(call(id, name), at: Date()),
+                .resulted(ToolResult(toolCallID: id, name: name, output: .text(""), scope: mark), at: Date()),
+            ]
+        }
+        let events: [AgentHistory.Event] =
+            [.received(AgentHistory.Input(content: GeneratedContent("go"), at: Date()), turn: TurnID())]
+            + step("1", "plan", ScopeMark(shown: ScopeName("plan")))
+            + step("2", "plan_needs_a", ScopeMark(shown: ScopeName("a")))
+            + step("3", "a_save", ScopeMark(shown: ScopeName("a")))
+            + step("4", "change", ScopeMark(shown: ScopeName("b")))
+            + step("5", "b_save", ScopeMark(ended: [ScopeName("b")]))
+        let history = try events.reduce(AgentHistory()) { try $0.applying($1) }
+
+        #expect(history.openScopes.map(\.name) == [ScopeName("plan"), ScopeName("a")])
+        #expect(history.openScopes.map(\.call.name) == ["plan", "plan_needs_a"])
+    }
 }

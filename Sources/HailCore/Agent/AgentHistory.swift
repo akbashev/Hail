@@ -19,6 +19,29 @@ public struct AgentHistory: Codable, Sendable, Equatable {
     /// The turn being worked on. One still open after a replay is a turn a crash interrupted.
     public private(set) var open: OpenTurn?
 
+    /// The scopes still open, as the results and notices say, each with the call that opened it,
+    /// in the order they were opened: calling them again in that order opens them again, each
+    /// child inside the scope it was opened in.
+    public var openScopes: [(name: ScopeName, call: ToolCall)] {
+        let turns = closed.map(\.steps) + (open.map { [$0.steps] } ?? [])
+        var opened: [(name: ScopeName, call: ToolCall)] = []
+        for steps in turns {
+            for (index, step) in steps.enumerated() {
+                guard let mark = step.scope else { continue }
+                opened.removeAll { mark.ended.contains($0.name) }
+                guard let name = mark.shown, !opened.contains(where: { $0.name == name }),
+                    case .resulted(let result, _) = step,
+                    let call = steps[..<index].last(where: {
+                        if case .called(let call, _) = $0 { call.id == result.toolCallID } else { false }
+                    }),
+                    case .called(let opening, _) = call
+                else { continue }
+                opened.append((name, opening))
+            }
+        }
+        return opened
+    }
+
     public init() {
         self.init(earlier: nil, closed: [], open: nil)
     }
@@ -188,9 +211,13 @@ extension AgentHistory {
         /// What the runtime told the model in the turn, as the model was told it.
         case noticed(Notice, at: Date)
 
-        /// What a result did to a scope.
+        /// What a result did to a scope, or a scope that ended, as a notice says.
         public var scope: ScopeMark? {
-            if case .resulted(let result, _) = self { result.scope } else { nil }
+            switch self {
+            case .resulted(let result, _): result.scope
+            case .noticed(.scopeEnded(let name, _), _): ScopeMark(ended: [name])
+            case .called, .noticed: nil
+            }
         }
     }
 
@@ -208,6 +235,9 @@ extension AgentHistory {
         /// Nothing records it now, as a repeated round runs like any other; it's kept so that
         /// journals that hold it still read.
         case toolCallsRepeated
+        /// A scope that was open didn't open again when the agent started again, and why: it's
+        /// ended.
+        case scopeEnded(ScopeName, why: String)
 
         /// The notice as the model reads it.
         public var words: String {
@@ -218,6 +248,8 @@ extension AgentHistory {
                 "From the runtime: you asked for the same tool calls as in the round before, and they weren't run again. To run them again, call them again; otherwise go on from the results above."
             case .answerOutOfShape(let written):
                 "From the runtime: your answer wasn't in the form asked for, so it wasn't taken. You wrote: \"\(written)\". Write it again in that form."
+            case .scopeEnded(let name, let why):
+                "From the runtime: \(name) ended when you started again: \(why)"
             case .toolCallsRanOut(let limit):
                 "From the runtime: this turn has made all \(limit) of its tool calls, so no more can be made in it. Answer now: say what you did and what's left to do, so you can go on when asked."
             }

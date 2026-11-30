@@ -10,14 +10,34 @@ public struct ToolExecution: Sendable {
     }
 }
 
-/// A call that finished while no turn was running: the call, and what it came to.
+/// What happened while no turn was running: a call that finished, with what it came to; or, when
+/// the agent started again, a scope opened again, with its page as it is now, or one that
+/// couldn't be, with why.
 public struct Arrival: Sendable, Equatable {
     public let call: ToolCall
     public let output: ToolOutput
+    public let what: What
 
-    public init(call: ToolCall, output: ToolOutput) {
+    public enum What: Sendable, Equatable {
+        case finished
+        case openedAgain(ScopeName)
+        case ended(ScopeName)
+    }
+
+    public init(call: ToolCall, output: ToolOutput, what: What = .finished) {
         self.call = call
         self.output = output
+        self.what = what
+    }
+
+    /// The arrival as the model reads it.
+    public var words: String {
+        switch what {
+        case .finished: "\(call.name) finished meanwhile: \(output.textRepresentation)"
+        case .openedAgain(let name):
+            "\(name) was open when you started again, and is open again, as it is now: \(output.textRepresentation)"
+        case .ended(let name): "\(name) was open when you started again, and ended: \(output.textRepresentation)"
+        }
     }
 }
 
@@ -51,6 +71,9 @@ public struct AgentSession: ~Copyable, Sendable {
     private var children: [InnerScope] = []
     /// The turn the model is in: the turn each call it makes is opened in.
     private var turn = TurnID()
+    /// What happened before the next turn began: scopes opened again, or not, when the agent
+    /// started again.
+    private var arrived: [Arrival] = []
 
     /// The authority effect-tools are checked against at dispatch. Defaults
     /// to ``FullAuthority`` (everything open); narrower authorities are
@@ -73,7 +96,8 @@ public struct AgentSession: ~Copyable, Sendable {
     /// the last turn.
     public mutating func begin(_ turn: TurnID) async -> [Arrival] {
         self.turn = turn
-        var arrivals: [Arrival] = []
+        var arrivals = arrived
+        arrived = []
         for entry in entries {
             switch await entry.scope.read({ $0.running })?.channel.enter(turn) {
             case .shown(let page, let offered), .opened(_, let page, let offered):
@@ -95,6 +119,26 @@ public struct AgentSession: ~Copyable, Sendable {
             }
         }
         return arrivals
+    }
+
+    /// Opens again the scopes that were open when the agent stopped, by calling again the calls that
+    /// opened them, in order: each child inside the scope it was in. Each one's page as it is now
+    /// arrives with the next turn; one that doesn't open again arrives with why, and is among
+    /// those returned, ended.
+    public mutating func reopen(_ scopes: [(name: ScopeName, call: ToolCall)]) async throws(AgentRuntimeError)
+        -> [(name: ScopeName, why: String)]
+    {
+        var ended: [(name: ScopeName, why: String)] = []
+        for (name, call) in scopes {
+            let result = try await execute(call).result
+            if result.scope?.shown == name, !result.isError {
+                arrived.append(Arrival(call: call, output: result.output, what: .openedAgain(name)))
+            } else {
+                arrived.append(Arrival(call: call, output: result.output, what: .ended(name)))
+                ended.append((name, result.output.textRepresentation))
+            }
+        }
+        return ended
     }
 
     /// Registers every tool through the same authority-aware erased witness.

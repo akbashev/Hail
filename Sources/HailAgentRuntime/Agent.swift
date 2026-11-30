@@ -683,9 +683,24 @@ public distributed actor Agent: AsyncSequence {
         turnContext: AgentTurnContext
     ) async throws(AgentRuntimeError) -> AgentSession {
         // The turn holds the agent's session while it runs, under this turn's authority and tools.
-        var session = self.session.take() ?? AgentSession()
+        var session: AgentSession
+        let started: Bool
+        if let kept = self.session.take() {
+            session = kept
+            started = false
+        } else {
+            session = AgentSession()
+            started = true
+        }
         session.authority = authority
         try await registerTools(in: &session, turnContext: turnContext)
+        // Started again: the scopes that were open are opened again, by their calls. One that
+        // can't be is ended, as the history says from now on.
+        if started {
+            for ended in try await session.reopen(state.history.openScopes) {
+                try await emitReasoningEvent(.history(.noticed(.scopeEnded(ended.name, why: ended.why), at: Date())))
+            }
+        }
         return session
     }
 

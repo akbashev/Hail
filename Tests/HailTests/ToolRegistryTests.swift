@@ -179,7 +179,8 @@ struct ToolRegistryTests {
         }
     }
 
-    @Test("a result's links are offered in its call's scope, first; calling another tool leaves it open, like a tab")
+    @Test(
+        "a result's links are offered on a page of their own, first; calling a root tool leaves the page, and it ends")
     func linksAreOffered() async throws {
         var registry = AgentSession()
         registry.register(tools: [LinkingTool(), NowTool()])
@@ -196,8 +197,10 @@ struct ToolRegistryTests {
         ])
         #expect(echoed[0].output == .text("hi"))
 
-        _ = try await registry.execute([ToolCall(id: "3", name: "now", arguments: GeneratedContent(properties: [:]))])
         #expect(registry.schemas().map(\.name) == ["generated_input", "now", "start"])
+
+        _ = try await registry.execute([ToolCall(id: "3", name: "now", arguments: GeneratedContent(properties: [:]))])
+        #expect(registry.schemas().map(\.name) == ["now", "start"])
     }
 
     /// Builds a list of names with the model, a call at a time: the names are a local of its
@@ -290,29 +293,29 @@ struct ToolRegistryTests {
         #expect(try await call(&scope, "4", "make").result.output.textRepresentation == "Made: Ann, Bob")
     }
 
-    @Test("a call still working stays open beside other calls, until ending the agent's scope cancels it")
-    func workingCallsStayOpen() async throws {
+    @Test("a call still working is a page: it stays open while its own tools are called, and ends when a root tool is")
+    func workingCallsEndWhenLeft() async throws {
         var registry = AgentSession()
         registry.register(tools: [ListTool(), NowTool()])
         _ = try await call(&registry, "1", "start")
-        _ = try await call(&registry, "2", "now")
+        _ = try await call(&registry, "2", "add", adding: "Ann")
         #expect(registry.schemas().map(\.name) == ["add", "make", "now", "start"])
-        _ = try await call(&registry, "3", "add", adding: "Ann")
 
-        await registry.end()
+        _ = try await call(&registry, "3", "now")
         #expect(registry.schemas().map(\.name) == ["now", "start"])
+        #expect(try await call(&registry, "4", "add", adding: "Bob").result.isError)
     }
 
-    @Test("two calls can work side by side, each answering its own")
-    func callsSideBySide() async throws {
+    @Test("starting a second call while one works ends the first: one path is open, never two side by side")
+    func oneCallWorksAtATime() async throws {
         var registry = AgentSession()
         registry.register(tools: [ListTool(), SecondListTool()])
         _ = try await call(&registry, "1", "start")
-        _ = try await call(&registry, "2", "start_second")
-        _ = try await call(&registry, "3", "add", adding: "Ann")
+        _ = try await call(&registry, "2", "add", adding: "Ann")
+        _ = try await call(&registry, "3", "start_second")
+        #expect(registry.schemas().map(\.name) == ["add_second", "make_second", "start", "start_second"])
         _ = try await call(&registry, "4", "add_second", adding: "Bob")
-        #expect(try await call(&registry, "5", "make").result.output.textRepresentation == "Made: Ann")
-        #expect(try await call(&registry, "6", "make_second").result.output.textRepresentation == "Made: Bob")
+        #expect(try await call(&registry, "5", "make_second").result.output.textRepresentation == "Made: Bob")
     }
 
     /// A second list, with tools of its own names, to work beside the first.

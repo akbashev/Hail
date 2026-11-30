@@ -95,8 +95,9 @@ public let assembleStandardPrompt: PromptAssembler = { context in
     )
 }
 
-/// The calls that last landed on each page, found by their place in the history, since a model may
-/// reuse call IDs: an earlier turn keeps them, to show where its work led.
+/// The calls that last landed on each page still open, found by their place in the history, since
+/// a model may reuse call IDs: an earlier turn keeps them, to show where the agent is. A page that
+/// ended is left as its call's result.
 struct Landings {
     /// A step's place: its turn, counting the open one last, and its index in the turn.
     struct Place: Hashable {
@@ -114,7 +115,10 @@ struct Landings {
                 value.landed.map { (address: $0, place: Place(turn: turn, step: step)) }
             }
         }
-        let latest = Dictionary(landings.map { ($0.address, $0.place) }) { _, later in later }.values
+        let open = Set(history.openPages)
+        let latest = Dictionary(landings.filter { open.contains($0.address) }.map { ($0.address, $0.place) }) {
+            _, later in later
+        }.values
         // Each result's call: the nearest call before it, in its turn, with its ID.
         let calls = latest.compactMap { place -> Place? in
             guard case .resulted(let result, _) = turns[place.turn][place.step] else { return nil }
@@ -165,7 +169,7 @@ func resultSegments(_ result: ToolResult) -> [Transcript.Segment] {
     result.output.transcriptSegments + (result.landed.map { [.text(.init(content: "→ \($0)"))] } ?? [])
 }
 
-/// A closed turn: what was said, the calls that show an open tab, and its answer. A failed,
+/// A closed turn: what was said, the calls that show a page still open, and its answer. A failed,
 /// cancelled or interrupted turn has no answer: the model never sees its own failures.
 func closedTurnEntries(_ turn: AgentHistory.ClosedTurn, _ shown: Landings.InTurn) -> [Transcript.Entry] {
     let answer: [Transcript.Entry] =

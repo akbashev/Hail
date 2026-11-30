@@ -51,9 +51,9 @@ public struct ToolPageAddress: RawRepresentable, Codable, Hashable, Sendable, Cu
 
 /// Why a page can't be shown now.
 public enum ToolPageUnavailable: Error, Sendable, Equatable {
-    /// It no longer exists: its tab closes.
+    /// It no longer exists: it ends, with the pages above it.
     case gone
-    /// It can't be reached now: its tab stays, and is shown again when it can be.
+    /// It can't be reached now: it ends, with the pages above it, as one that's gone does.
     case unreachable(String)
 }
 
@@ -71,7 +71,7 @@ public struct NoToolPages: ToolPages {
     }
 }
 
-/// Going to a page: the call lands on its address, and the session opens it as a tab, as it
+/// Going to a page: the call lands on its address, and the session opens it, as it
 /// opens any page a call lands on.
 public struct ToolPageEffect: ScopedEffect, Sendable {
     public let name = "pages.open"

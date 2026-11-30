@@ -116,6 +116,27 @@ struct PromptAssemblyPersonaTests {
         #expect(request.history.map(text(in:)) == ["weather?", "", "checked again\n→ weather", "done"])
     }
 
+    @Test("an earlier turn drops the page of one the agent left: that call is kept as what it did")
+    func earlierTurnDropsPagesThatEnded() throws {
+        let weather = ToolPageAddress(rawValue: "weather")
+        let request = assembleStandardPrompt(
+            try context([
+                received("weather?"),
+                .called(
+                    ToolCall(id: "1", name: "getWeather", arguments: GeneratedContent(properties: [:])), at: Date()),
+                .resulted(
+                    ToolResult(toolCallID: "1", name: "getWeather", output: .text("checked"), landed: weather),
+                    at: Date()),
+                .called(ToolCall(id: "2", name: "remember", arguments: GeneratedContent(properties: [:])), at: Date()),
+                .resulted(
+                    ToolResult(toolCallID: "2", name: "remember", output: .text("noted"), ended: [weather]), at: Date()
+                ),
+                replied(GeneratedContent("done")),
+            ]))
+
+        #expect(request.history.map(text(in:)) == ["weather?", "done"])
+    }
+
     @Test("the open turn is whole and last")
     func openTurnIsWhole() throws {
         let request = assembleStandardPrompt(

@@ -1047,7 +1047,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
             guard contextRecoveryAttempts < 3 else {
                 throw AgentRuntimeError.contextLengthExceeded
             }
-            // The turn's work so far is folded into the summary; its open tabs offer what they
+            // The turn's work so far is folded into the summary; its open pages offer what they
             // offer now, unless the turn has made all its calls.
             let schemas = callsRanOut ? [] : session.schemas()
             let modelTools = callsRanOut ? [] : session.allTools()

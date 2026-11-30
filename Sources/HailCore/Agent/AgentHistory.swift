@@ -23,6 +23,22 @@ public struct AgentHistory: Codable, Sendable, Equatable {
         self.init(earlier: nil, closed: [], open: nil)
     }
 
+    /// The pages the agent is on, from the bottom up, as the results say: each page a call landed
+    /// on, until a call ended it.
+    public var openPages: [ToolPageAddress] {
+        Self.pages(from: earlier?.open ?? [], after: closed.map(\.steps) + (open.map { [$0.steps] } ?? []))
+    }
+
+    /// The pages open after `turns`, starting from `pages`.
+    static func pages(from pages: [ToolPageAddress], after turns: [[Step]]) -> [ToolPageAddress] {
+        var open = pages
+        for case .resulted(let result, _) in turns.joined() {
+            open.removeAll { result.ended.contains($0) }
+            if let landed = result.landed, !open.contains(landed) { open.append(landed) }
+        }
+        return open
+    }
+
     private init(earlier: Earlier?, closed: [ClosedTurn], open: OpenTurn?) {
         self.earlier = earlier
         self.closed = closed
@@ -77,8 +93,10 @@ public struct AgentHistory: Codable, Sendable, Equatable {
         let earlierInputs = earlier?.kept ?? []
         let stays = kept.selecting(earlierInputs + folded.map { Archived(turn: $0.id, input: $0.input) })
         let staying = Set(stays.map(\.turn))
+        let foldedSteps = folded.map(\.steps) + (open.map { [Array($0.steps.prefix(work))] } ?? [])
         return Fold(
             kept: stays,
+            pages: Self.pages(from: earlier?.open ?? [], after: foldedSteps),
             closed: Array(closed.dropFirst(folded.count)),
             open: open.map { OpenTurn(id: $0.id, input: $0.input, steps: Array($0.steps.dropFirst(work))) },
             folded: folded,
@@ -131,8 +149,10 @@ extension AgentHistory {
 
     /// A history with some turns' work taken out, before its summary is written.
     public struct Fold: Sendable, Equatable {
-        /// What stays: earlier inputs word for word, the turns after the fold, the open turn.
+        /// What stays: earlier inputs word for word, the pages still open after the folded work,
+        /// the turns after the fold, the open turn.
         public let kept: [Archived]
+        public let pages: [ToolPageAddress]
         public let closed: [ClosedTurn]
         public let open: OpenTurn?
         /// What the summary is to cover: the folded turns, the open turn's work when it's folded,
@@ -142,7 +162,7 @@ extension AgentHistory {
         public let dropped: [Archived]
 
         public func summarized(by summary: Summary) -> AgentHistory {
-            AgentHistory(earlier: Earlier(summary: summary, kept: kept), closed: closed, open: open)
+            AgentHistory(earlier: Earlier(summary: summary, kept: kept, open: pages), closed: closed, open: open)
         }
     }
 
@@ -191,6 +211,11 @@ extension AgentHistory {
         /// The page a result landed on.
         public var landed: ToolPageAddress? {
             if case .resulted(let result, _) = self { result.landed } else { nil }
+        }
+
+        /// The pages a result's call ended.
+        public var ended: [ToolPageAddress] {
+            if case .resulted(let result, _) = self { result.ended } else { [] }
         }
     }
 
@@ -264,6 +289,8 @@ extension AgentHistory {
     public struct Earlier: Codable, Sendable, Equatable {
         public let summary: Summary
         public let kept: [Archived]
+        /// The pages the agent was on after the folded work, from the bottom up.
+        public let open: [ToolPageAddress]
     }
 
     /// Where a compaction cuts the history: everything before it goes into the summary.

@@ -35,6 +35,12 @@ result, or a ``ToolPage`` the call opened. The model starts each turn from a few
 the rest through them, instead of seeing every tool at once. The tools a turn starts with are its
 ``TurnTools``.
 
+Pages nest like function calls, and only one path is open. A page a call lands on opens on top of
+the page whose tool was called. Calling a tool of a page further down ends the pages above it, as
+code goes on in the caller once a function returns: calling a root tool ends them all, and landing
+on a page already open goes back to it. Each page is opened again from its address at every turn,
+and after the agent starts again.
+
 ### Effects
 
 An effect is anything an agent does outside its own reasoning: reading or writing a file, running a

@@ -683,9 +683,13 @@ public distributed actor Agent: AsyncSequence {
         turnContext: AgentTurnContext
     ) async throws(AgentRuntimeError) -> AgentSession {
         // The turn holds the agent's session while it runs, under this turn's authority and tools.
-        var session = self.session.take() ?? AgentSession()
+        let kept = self.session.take()
+        let started = kept == nil
+        var session = kept ?? AgentSession()
         session.authority = authority
         try await registerTools(in: &session, turnContext: turnContext)
+        // Started again: it's back on the pages it was on, as they are now.
+        if started { await session.restore(state.history.openPages) }
         return session
     }
 

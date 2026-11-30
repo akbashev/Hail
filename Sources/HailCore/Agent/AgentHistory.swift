@@ -23,8 +23,13 @@ public struct AgentHistory: Codable, Sendable, Equatable {
     /// in the order they were opened: calling them again in that order opens them again, each
     /// child inside the scope it was opened in.
     public var openScopes: [(name: ScopeName, call: ToolCall)] {
-        let turns = closed.map(\.steps) + (open.map { [$0.steps] } ?? [])
-        var opened: [(name: ScopeName, call: ToolCall)] = []
+        Self.open(carried: earlier?.carried ?? [], in: closed.map(\.steps) + (open.map { [$0.steps] } ?? []))
+    }
+
+    /// The scopes open after `turns`, starting from those `carried`: each with the call that
+    /// opened it, in order.
+    static func open(carried: [Carried], in turns: [[Step]]) -> [(name: ScopeName, call: ToolCall)] {
+        var opened = carried.map { (name: $0.name, call: $0.opening) }
         for steps in turns {
             for (index, step) in steps.enumerated() {
                 guard let mark = step.scope else { continue }
@@ -98,6 +103,10 @@ public struct AgentHistory: Codable, Sendable, Equatable {
             (folded, work) = (closed, steps)
         }
         let earlierInputs = earlier?.kept ?? []
+        let carrying = carried(
+            folding: folded.map(\.steps) + (open.map { [Array($0.steps.prefix(work))] } ?? []),
+            staying: closed.dropFirst(folded.count).map(\.steps)
+                + (open.map { [Array($0.steps.dropFirst(work))] } ?? []))
         let stays = kept.selecting(earlierInputs + folded.map { Archived(turn: $0.id, input: $0.input) })
         let staying = Set(stays.map(\.turn))
         return Fold(
@@ -107,8 +116,41 @@ public struct AgentHistory: Codable, Sendable, Equatable {
             folded: folded,
             foldedWork: work > 0
                 ? open.map { OpenTurn(id: $0.id, input: $0.input, steps: Array($0.steps.prefix(work))) } : nil,
-            dropped: earlierInputs.filter { !staying.contains($0.turn) }
+            dropped: earlierInputs.filter { !staying.contains($0.turn) },
+            carried: carrying
         )
+    }
+
+    /// What a fold carries: each scope still open after all of it whose opening call is folded,
+    /// with its latest page when that's folded too.
+    private func carried(folding: [[Step]], staying: [[Step]]) -> [Carried] {
+        let before = earlier?.carried ?? []
+        let afterFold = Self.open(carried: before, in: folding)
+        let stillOpen = Set(Self.open(carried: before, in: folding + staying).map(\.name))
+        let shownAfter = Set(staying.flatMap { $0.compactMap { $0.scope?.shown } })
+        return afterFold.filter { stillOpen.contains($0.name) }.map { scope in
+            let latest =
+                shownAfter.contains(scope.name)
+                ? nil
+                : Self.latest(scope.name, in: folding) ?? before.first { $0.name == scope.name }?.latest
+            return Carried(name: scope.name, opening: scope.call, latest: latest)
+        }
+    }
+
+    /// The call and result that last showed `name`'s page in `turns`.
+    private static func latest(_ name: ScopeName, in turns: [[Step]]) -> Shown? {
+        for steps in turns.reversed() {
+            for (index, step) in steps.enumerated().reversed() {
+                guard step.scope?.shown == name, case .resulted(let result, _) = step,
+                    let found = steps[..<index].last(where: {
+                        if case .called(let call, _) = $0 { call.id == result.toolCallID } else { false }
+                    }),
+                    case .called(let call, _) = found
+                else { continue }
+                return Shown(call: call, result: result)
+            }
+        }
+        return nil
     }
 
     private func openTurn() throws(InvalidEvent) -> OpenTurn {
@@ -163,9 +205,12 @@ extension AgentHistory {
         public let folded: [ClosedTurn]
         public let foldedWork: OpenTurn?
         public let dropped: [Archived]
+        /// The scopes still open whose work is folded: kept beside the summary, not in it.
+        public let carried: [Carried]
 
         public func summarized(by summary: Summary) -> AgentHistory {
-            AgentHistory(earlier: Earlier(summary: summary, kept: kept), closed: closed, open: open)
+            AgentHistory(
+                earlier: Earlier(summary: summary, kept: kept, carried: carried), closed: closed, open: open)
         }
     }
 
@@ -296,6 +341,22 @@ extension AgentHistory {
     public struct Earlier: Codable, Sendable, Equatable {
         public let summary: Summary
         public let kept: [Archived]
+        /// The scopes open when their work was folded: kept, not summarized.
+        public let carried: [Carried]
+    }
+
+    /// A scope still open whose work was folded into the summary: the call that opened it, to
+    /// open it again, and its latest page, when that was folded too, as the model saw it.
+    public struct Carried: Codable, Sendable, Equatable {
+        public let name: ScopeName
+        public let opening: ToolCall
+        public let latest: Shown?
+    }
+
+    /// A call, and its result, which showed a scope's page.
+    public struct Shown: Codable, Sendable, Equatable {
+        public let call: ToolCall
+        public let result: ToolResult
     }
 
     /// Where a compaction cuts the history: everything before it goes into the summary.

@@ -87,6 +87,7 @@ public let assembleStandardPrompt: PromptAssembler = { context in
     return PreparedRequest(
         prefix: prefix,
         history: (history.earlier?.kept ?? []).map { inputEntry($0.input) }
+            + carriedPages(history).flatMap { shownEntries($0) }
             + history.closed.enumerated().flatMap { closedTurnEntries($1, shown.in(turn: $0)) },
         openTurn: history.open.map {
             turnEntries(input: $0.input, steps: $0.steps, shown.in(turn: history.closed.count))
@@ -139,6 +140,27 @@ struct OpenScopePages {
         /// Whether the step showed an open scope's page last, or is the call it answers.
         func shows(_ step: Int) -> Bool { steps.contains(step) }
     }
+}
+
+/// The pages of scopes still open whose work was folded into the summary, as the model saw them,
+/// while no later turn shows them again.
+func carriedPages(_ history: AgentHistory) -> [AgentHistory.Shown] {
+    let open = Set(history.openScopes.map(\.name))
+    let turns = history.closed.map(\.steps) + (history.open.map { [$0.steps] } ?? [])
+    let shownLater = Set(turns.flatMap { $0.compactMap { $0.scope?.shown } })
+    return (history.earlier?.carried ?? []).compactMap { carried in
+        guard open.contains(carried.name), !shownLater.contains(carried.name) else { return nil }
+        return carried.latest
+    }
+}
+
+/// A call that showed a scope's page, and its result, as the model saw them.
+func shownEntries(_ shown: AgentHistory.Shown) -> [Transcript.Entry] {
+    [
+        .toolCalls(.init([transcriptToolCall(shown.call)])),
+        .toolOutput(
+            .init(id: shown.result.toolCallID, toolName: shown.result.name, segments: resultSegments(shown.result))),
+    ]
 }
 
 func inputEntry(_ input: AgentHistory.Input) -> Transcript.Entry {

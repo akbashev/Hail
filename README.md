@@ -133,7 +133,7 @@ struct ListenTool {
 }
 ```
 
-A tool's result can also say what comes next: tools the model can call next, offered beside the result, or a page of tools the call opened. The model starts each turn from a few tools and reaches the rest through them, instead of seeing every tool at once.
+A tool's result can also say what comes next: tools the model can call next, offered beside the result, or a page of tools the call opened. The model starts each turn from a few tools and reaches the rest through them, instead of seeing every tool at once. Pages nest like function calls, one path at a time: calling a tool of a page further down ends the pages above it, as code goes on in the caller once a function returns.
 
 ## Effects and authority
 

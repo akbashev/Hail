@@ -112,7 +112,7 @@ public struct CallReturn: Sendable {
     public enum Next: Sendable {
         /// Tools the model can call next, offered beside the result.
         case links([any Tool])
-        /// The page the call landed on: opened by its host, now and whenever its tab is shown.
+        /// The page the call landed on: opened by its host, now and whenever it's shown.
         case page(ToolPageAddress)
     }
 

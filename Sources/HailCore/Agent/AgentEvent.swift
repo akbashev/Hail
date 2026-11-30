@@ -68,6 +68,9 @@ public struct ToolResult: Codable, Sendable, Equatable {
     public let output: ToolOutput
     /// The page the call landed on: only its address is kept, never what it showed.
     public let landed: ToolPageAddress?
+    /// The pages the call ended, from the bottom up: those above where it was made, and those it
+    /// went back past.
+    public let ended: [ToolPageAddress]
     public let failureKind: ToolFailureKind?
 
     public var isError: Bool { failureKind != nil }
@@ -77,12 +80,14 @@ public struct ToolResult: Codable, Sendable, Equatable {
         name: String,
         output: ToolOutput,
         landed: ToolPageAddress? = nil,
+        ended: [ToolPageAddress] = [],
         failureKind: ToolFailureKind? = nil
     ) {
         self.toolCallID = toolCallID
         self.name = name
         self.output = output
         self.landed = landed
+        self.ended = ended
         self.failureKind = failureKind
     }
 
@@ -91,6 +96,7 @@ public struct ToolResult: Codable, Sendable, Equatable {
         case name
         case output
         case landed
+        case ended
         case failureKind = "failure_kind"
     }
 }

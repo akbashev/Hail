@@ -153,35 +153,26 @@ extension Tool where Call == Never {
 /// A tool call running in its scope, held by the scope it was called from. Ending it is how the
 /// call ends: with its result, or cancelled if it's left first. Dropped, it's cancelled.
 struct Scope: ~Copyable, Sendable {
-    /// The call that opened it, and its turn: none for a tab restored from the agent's history.
+    /// The call that opened it, and its turn: none for a page restored from the agent's history.
     let origin: Origin?
-    /// The page it shows, for a call that landed on one: its tab, opened again whenever it's shown.
+    /// The page it shows, for a call that landed on one: opened again whenever it's shown.
     var address: ToolPageAddress?
     /// The call still working in it; nil once the call has its result.
     let running: RunningCall?
     /// The tools the working call offers.
     var offered: [ToolDefinition]
-    /// The tools its page links to: each called in a scope of its own, inside this one.
+    /// The tools its page links to: each called in a scope of its own, on top of this one.
     var links: [AnyTool]
-    /// The scopes opened inside it, oldest first.
-    var children: [InnerScope] = []
 
     var tools: [AnyTool] { offered.map(AnyTool.init(offered:)) + links }
 
-    /// Cancels it, and every scope inside it, waiting for each call to stop.
+    /// Cancels it, waiting for its call to stop.
     consuming func end() async {
-        for child in children.reversed() {
-            if let token = child.take() { await token.end() }
-        }
         if let running { await running.end() }
     }
 
-    /// Ends it well, and every scope inside it first: each call's `next()` gives nil, and it
-    /// finishes, rather than being cancelled.
+    /// Ends it well: its call's `next()` gives nil, and it finishes, rather than being cancelled.
     consuming func finish() async {
-        for child in children.reversed() {
-            if let token = child.take() { await token.finish() }
-        }
         if let running { await running.finish() }
     }
 

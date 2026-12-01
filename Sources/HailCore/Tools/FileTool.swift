@@ -9,7 +9,7 @@ public import ScopedEffect
 
 @Tool(
     "file",
-    description: "Read and write files in the project. Use this to read code, write new files, or edit existing ones."
+    description: "Read and write files in the project."
 )
 public struct FileTool {
     public var schema: ToolDefinition {

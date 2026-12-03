@@ -277,8 +277,9 @@ public struct AnyTool: Sendable {
     }
 
     /// A tool a scope offers, as the model sees it: the scope answers its calls, so it never
-    /// starts one of its own.
-    init(offered schema: ToolDefinition) {
+    /// starts one of its own. A tool's description on another node is one too: the node that has
+    /// the tool answers its calls.
+    package init(offered schema: ToolDefinition) {
         self.name = schema.name
         self.description = schema.description
         self.schema = schema

@@ -19,7 +19,7 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "509.0.0"..<"605.0.0"),
         .package(url: "https://github.com/turgai-labs/swift-distributed-actors.git", branch: "turgai-integration"),
-        .package(url: "https://github.com/akbashev/cluster-virtual-actors.git", branch: "stable-references"),
+        .package(url: "https://github.com/akbashev/cluster-virtual-actors.git", branch: "turgai-integration"),
         .package(url: "https://github.com/akbashev/cluster-event-sourcing.git", branch: "turgai-integration"),
         .package(
             // A response that says it reached its token limit, and the schema of a type that holds
@@ -128,6 +128,7 @@ let package = Package(
             dependencies: [
                 "Hail", "HailCore", "HailModelRuntime", "HailAgentRuntime", "ScopedEffect",
                 .product(name: "EventSourcing", package: "cluster-event-sourcing"),
+                .product(name: "VirtualActors", package: "cluster-virtual-actors"),
                 .product(name: "HTTPTypes", package: "swift-http-types"),
             ],
             swiftSettings: [

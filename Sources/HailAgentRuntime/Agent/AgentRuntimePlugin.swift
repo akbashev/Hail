@@ -129,13 +129,18 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         Self.pluginKey
     }
 
-    private var activeAgentIndex: ActiveAgentIndex?
+    /// Running once its node starts it, with what it has only while it runs: the node, which it's
+    /// reached through (`system.agentRuntime`), so the node of everything it's asked; the node's
+    /// model router; and the cluster's index of active agents. Stopped before that, and once its
+    /// node stops it, when it lets all of them go.
+    private var state = State.stopped
+    private enum State {
+        case stopped
+        case running(ClusterSystem, router: ModelRouter, activeAgents: ActiveAgentIndex)
+    }
     private let deliveryTracker: AgentDeliveryTracker
     private let routerConfiguration: ModelRouterConfiguration
     private let modelEndpointProvider: ModelEndpointProvider?
-    /// The node's model router, made as the plugin starts: the host's endpoints are made on its
-    /// node.
-    private var modelRouter: ModelRouter!
     /// Host-selected ceiling on tool-call rounds within a single turn.
     /// There is intentionally no runtime fallback: this is an application
     /// safety policy supplied at composition time.
@@ -303,21 +308,19 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         return workspace
     }
 
-    /// The definition of the agent `spawnConfig` spawns, as the host gives it to an agent on
-    /// `actorSystem`.
-    public func definition(
-        for spawnConfig: AgentSpawnConfig, on actorSystem: ClusterSystem
-    ) async throws -> AgentDefinition {
-        try await definitionProvider?(spawnConfig, actorSystem)
+    /// The definition of the agent `spawnConfig` spawns, as the host gives it to an agent on this
+    /// node.
+    public func definition(for spawnConfig: AgentSpawnConfig) async throws -> AgentDefinition {
+        try await definitionProvider?(spawnConfig, try running().system)
             ?? .defaultDefinition(for: spawnConfig.agentID.role)
     }
 
-    /// The model the agent `agentID` asks, as the host selects it for an agent on `actorSystem`.
+    /// The model the agent `agentID` asks, as the host selects it for an agent on this node.
     public func modelConfiguration(
-        for agentID: AgentID, on actorSystem: ClusterSystem
+        for agentID: AgentID
     ) async throws(AgentRuntimeError) -> ModelConfiguration {
         do {
-            return try await modelSelectionProvider(ModelSelectionRequest(agentID: agentID), actorSystem)
+            return try await modelSelectionProvider(ModelSelectionRequest(agentID: agentID), try running().system)
         } catch {
             throw .configurationError(
                 "Could not resolve model configuration: \(error)"
@@ -329,6 +332,12 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
 
     /// Creates the endpoint for one execution turn. The endpoint is not
     /// retained by the runtime.
+    ///
+    /// The model runs on the agent's runner, on a node its provider can run on: Apple's on a node
+    /// with Foundation Models, a llama.cpp model on one with local models, any other on any node.
+    /// The endpoint given here sends each request there, and brings back what the model does, its
+    /// tool calls too, for the turn to run. The runner makes the model with its node's own
+    /// configuration, so `workspace` and `authority`, which are this node's, stay here.
     public func endpoint(
         for model: String,
         agentID: AgentID,
@@ -337,7 +346,35 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         authority: (any Authority)? = nil,
         reasoningEffort: ReasoningEffort? = nil
     ) async throws(ModelRouterError) -> any ModelEndpoint {
-        try await modelRouter.endpoint(
+        let parsed: AgentModel
+        do {
+            parsed = try AgentModel(model)
+        } catch {
+            throw .invalidModel(error)
+        }
+        do {
+            return try await RunnerEndpoint.make(
+                for: ModelRunnerTarget(
+                    model: model, agentID: agentID, executionPolicy: executionPolicy, reasoningEffort: reasoningEffort),
+                provider: parsed.provider,
+                on: try running().system
+            )
+        } catch {
+            throw .endpointProviderFailed(parsed.provider, String(describing: error))
+        }
+    }
+
+    /// The endpoint this node makes for a model, with its own configuration: what a runner on this
+    /// node runs.
+    package func localEndpoint(
+        for model: String,
+        agentID: AgentID,
+        workspace: AgentWorkspace? = nil,
+        executionPolicy: AgentExecutionPolicy = .autonomousWorkspace,
+        authority: (any Authority)? = nil,
+        reasoningEffort: ReasoningEffort? = nil
+    ) async throws -> any ModelEndpoint {
+        try await running().router.endpoint(
             for: model,
             agentID: agentID,
             workspace: workspace,
@@ -352,33 +389,33 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
     /// Adds an active-agent entry to the liveness index. Failure means the
     /// index is unavailable; it does not mean the agent failed to activate.
     public func register(entry: AgentDirectoryEntry) async throws {
-        guard let activeAgentIndex else { throw AgentDirectoryError.unavailable }
+        let activeAgentIndex = try activeAgents()
         try await activeAgentIndex.register(entry: entry)
     }
 
     /// Removes an active-agent entry from the liveness index. Failure should be
     /// treated as stale discovery data, not as a lifecycle veto.
     public func unregister(agentID: AgentID) async throws {
-        guard let activeAgentIndex else { throw AgentDirectoryError.unavailable }
+        let activeAgentIndex = try activeAgents()
         try await activeAgentIndex.unregister(agentID: agentID)
     }
 
     /// Returns an active-agent entry, if the liveness index currently knows it.
     /// A `nil` result is not an existence check for the durable agent.
     public func entry(forAgentID agentID: AgentID) async throws -> AgentDirectoryEntry? {
-        guard let activeAgentIndex else { throw AgentDirectoryError.unavailable }
+        let activeAgentIndex = try activeAgents()
         return try await activeAgentIndex.entry(forAgentID: agentID)
     }
 
     public func agents(ofType role: Role) async throws -> [AgentDirectoryEntry] {
-        guard let activeAgentIndex else { throw AgentDirectoryError.unavailable }
+        let activeAgentIndex = try activeAgents()
         return try await activeAgentIndex.agents(ofType: role)
     }
 
     /// Lists currently active agents. Passivated or not-yet-reactivated agents
     /// are intentionally absent.
     public func allAgents() async throws -> [AgentDirectoryEntry] {
-        guard let activeAgentIndex else { throw AgentDirectoryError.unavailable }
+        let activeAgentIndex = try activeAgents()
         return try await activeAgentIndex.allAgents()
     }
 
@@ -433,20 +470,35 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
     // MARK: Lifecycle hooks
 
     public func start(_ system: ClusterSystem) async throws {
-        self.modelRouter = ModelRouter(
+        let router = ModelRouter(
             configuration: routerConfiguration,
             modelEndpointProvider: modelEndpointProvider.map { provider in
                 { @Sendable request in try await provider(request, system) }
             }
         )
-        self.activeAgentIndex = try await system.singleton.host(name: "\(Self.pluginKey)_active_index") {
+        let activeAgents = try await system.singleton.host(name: "\(Self.pluginKey)_active_index") {
             ActiveAgentIndex(actorSystem: $0)
         }
+        self.state = .running(system, router: router, activeAgents: activeAgents)
     }
 
     public func stop(_ system: ClusterSystem) async {
         await deliveryTracker.cancelAll()
-        self.activeAgentIndex = nil
+        self.state = .stopped
+    }
+
+    /// Its node and the node's model router, while it runs.
+    private func running() throws(AgentRuntimeError) -> (system: ClusterSystem, router: ModelRouter) {
+        guard case .running(let system, let router, _) = state else {
+            throw .configurationError("The agent runtime isn't running on a node.")
+        }
+        return (system, router)
+    }
+
+    /// The cluster's index of active agents, while it runs.
+    private func activeAgents() throws(AgentDirectoryError) -> ActiveAgentIndex {
+        guard case .running(_, _, let activeAgents) = state else { throw .unavailable }
+        return activeAgents
     }
 
     nonisolated public func onActorReady<Act: DistributedActor>(_ actor: Act) where Act.ID == ClusterSystem.ActorID {}

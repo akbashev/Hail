@@ -128,6 +128,7 @@ let package = Package(
             dependencies: [
                 "Hail", "HailCore", "HailModelRuntime", "HailAgentRuntime", "ScopedEffect",
                 .product(name: "EventSourcing", package: "cluster-event-sourcing"),
+                .product(name: "VirtualActors", package: "cluster-virtual-actors"),
                 .product(name: "HTTPTypes", package: "swift-http-types"),
             ],
             swiftSettings: [

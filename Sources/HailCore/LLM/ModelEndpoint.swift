@@ -60,7 +60,7 @@ public struct ContextUsage: Codable, Sendable, Equatable {
 }
 
 /// Non-terminal provider activity. Activity never becomes the model result.
-public enum ModelActivity: Sendable, Equatable {
+public enum ModelActivity: Codable, Sendable, Equatable {
     case reasoningDelta(GeneratedContent)
     case status(GeneratedContent)
 }
@@ -96,6 +96,29 @@ public struct ToolAnswer: Sendable {
     public var reading: String {
         ([result.output.textRepresentation] + (page.map { [$0.reading] } ?? []))
             .joined(separator: "\n\n")
+    }
+}
+
+extension ToolAnswer {
+    /// An answer as it crosses to another node, where only the model reads it: a tool is its
+    /// description there, and a page what the model reads of it. The calls the model makes come
+    /// back to the session that has the tools, so the model needs no more.
+    package struct Crossing: Codable, Sendable {
+        let result: ToolResult
+        let page: String?
+        let tools: [ToolDefinition]
+    }
+
+    package var crossing: Crossing {
+        Crossing(result: result, page: page?.reading, tools: tools.map(\.schema))
+    }
+
+    package init(_ crossing: Crossing) {
+        self.init(
+            result: crossing.result,
+            page: crossing.page.map { ToolPage.text($0) },
+            tools: crossing.tools.map(AnyTool.init(offered:))
+        )
     }
 }
 
@@ -146,7 +169,7 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendabl
 /// The semantic purpose of a model request. Providers can use this to apply
 /// operation-specific limits without making compaction a provider-specific
 /// concern in the reasoning loop.
-public enum ModelRequestPurpose: Sendable, Equatable {
+public enum ModelRequestPurpose: Codable, Sendable, Equatable {
     case generation
     case compaction(maxOutputTokens: Int)
 }
@@ -154,7 +177,7 @@ public enum ModelRequestPurpose: Sendable, Equatable {
 /// An optional per-request override for a model's reasoning behavior.
 /// ``providerDefault`` preserves the endpoint's configured behavior; providers
 /// that expose an explicit switch may honor ``enabled`` or ``disabled``.
-public enum ModelReasoningOverride: Sendable, Equatable {
+public enum ModelReasoningOverride: Codable, Sendable, Equatable {
     case providerDefault
     case enabled
     case disabled
@@ -274,7 +297,7 @@ extension ModelEndpoint {
 
 }
 
-public enum ModelEndpointError: Error, Sendable, Equatable {
+public enum ModelEndpointError: Error, Codable, Sendable, Equatable {
     case configuration(String)
     case authentication
     case unavailable

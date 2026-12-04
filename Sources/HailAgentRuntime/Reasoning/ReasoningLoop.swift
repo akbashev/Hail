@@ -234,6 +234,19 @@ enum TurnEnd: Equatable {
 
 /// How a turn starts: with something just said to the agent, which opens it; or resuming the
 /// open turn a crash interrupted, which is already in the history.
+/// How a turn's reply reaches whoever streams it. It's always written: the history keeps it, and
+/// it's what the turn answers. It's spoken too, by a voice, when the reply says it's spoken.
+enum ReplyDelivery: Sendable {
+    case written
+    case spoken(ReplyVoice)
+}
+
+/// A voice a reply is spoken with: `text` said, each piece of audio with the sentence it speaks
+/// given to `spoken` as it's made.
+struct ReplyVoice: Sendable {
+    let speak: @Sendable (_ text: String, _ spoken: @escaping @Sendable (SpokenAudio, String) async -> Void) async throws -> Void
+}
+
 enum TurnOpening: Sendable {
     case received(AgentHistory.Input)
     case resumed(AgentHistory.OpenTurn)
@@ -333,6 +346,8 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
     /// (and the provider bill) without bound; exceeding the ceiling fails
     /// the turn as model misbehavior instead of hanging it.
     let maxToolRounds: Int
+    /// How its reply reaches whoever streams the turn: written, and spoken too.
+    let delivery: ReplyDelivery
 
     private let logger: Logger
     /// Swift clock used for monotonic elapsed-time measurements. Event dates
@@ -458,7 +473,8 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         compactionOperation: CompactionOperation? = nil,
         assemblePrompt: @escaping PromptAssembler = assembleStandardPrompt,
         clock: ClockType,
-        maxToolRounds: Int
+        maxToolRounds: Int,
+        delivery: ReplyDelivery = .written
     ) {
         self.agentID = agentID
         self.turnID = turnID
@@ -477,6 +493,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         self.assemblePrompt = assemblePrompt
         self.clock = clock
         self.maxToolRounds = maxToolRounds
+        self.delivery = delivery
     }
 
     /// After a turn: compacts the history when the context the last request reported is past the
@@ -914,6 +931,19 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         let timestamp = Date()
         try await emit(.history(.replied(AgentHistory.Reply(content: outcome.generatedContent, at: timestamp))))
         await broadcast(.responseRecorded(content: outcome, at: timestamp), to: connection)
+        // A reply that says it's spoken is spoken before the run completes, so whoever streams the
+        // turn hears it within it. The reply stands whether or not it's heard.
+        if case .spoken(let voice) = delivery, case .say(let text)? = (outcome as? any Speakable)?.speech {
+            do {
+                try await voice.speak(text) { audio, sentence in
+                    await self.broadcast(.spoken(audio, sentence: sentence, at: Date()), to: connection)
+                }
+            } catch {
+                logger.warning(
+                    "The reply wasn't spoken",
+                    metadata: ["agentID": .string(agentID.rawValue), "error": .string(String(describing: error))])
+            }
+        }
         await broadcast(.runCompleted(at: Date()), to: connection)
     }
 

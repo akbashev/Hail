@@ -75,6 +75,12 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     /// A piece of the model's reasoning, apart from its reply.
     case reasoning(GeneratedContent, at: Date)
     case responseRecorded(content: Output, at: Date)
+    /// What the agent heard of the audio it was given: the words so far as they come, then what was
+    /// said.
+    case heard(HeardEvent, at: Date)
+    /// A piece of the reply spoken, with the sentence it speaks: an agent with a voice speaks a reply
+    /// that says it's spoken.
+    case spoken(SpokenAudio, sentence: String, at: Date)
     case runCompleted(at: Date)
     case runFailed(error: AgentRuntimeError, at: Date)
 }

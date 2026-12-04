@@ -156,7 +156,8 @@ public distributed actor Agent: AsyncSequence {
                 Task {
                     defer { stream.finish() }
                     do {
-                        try await self.run(turn.input.content, opening: .resumed(turn), through: stream.connection)
+                        try await self.run(
+                            turn.input.content, opening: .turn(.resumed(turn)), speaking: .silent, through: stream.connection)
                     } catch {
                         actorSystem.log.error(
                             "Interrupted turn replay failed",
@@ -311,9 +312,7 @@ public distributed actor Agent: AsyncSequence {
         through connection: AgentConnection<Output>
     ) async throws
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        try await run(
-            input, opening: .received(AgentHistory.Input(content: input.generatedContent, at: Date())),
-            through: connection)
+        try await run(input, opening: Self.opening(of: input), speaking: .toCaller, through: connection)
     }
 
     /// Runs one turn, when it's idle: asked while it's doing something, it says it's busy. The loop
@@ -322,7 +321,8 @@ public distributed actor Agent: AsyncSequence {
     /// one asked again by whoever it answered finds it ready.
     private func run<Input: Codable & Sendable, Output>(
         _ input: Input,
-        opening: TurnOpening,
+        opening planned: Opening,
+        speaking: Speaking,
         through connection: AgentConnection<Output>
     ) async throws
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
@@ -330,14 +330,39 @@ public distributed actor Agent: AsyncSequence {
         if case .busy(let busy) = currentStatus { throw AgentRuntimeError.busy(busy) }
         setStatus(.busy(.responding))
         let turnID: TurnID =
-            switch opening {
-            case .received: TurnID()
-            case .resumed(let turn): turn.id
+            switch planned {
+            case .turn(.received), .hearing: TurnID()
+            case .turn(.resumed(let turn)): turn.id
             }
         let workTask = Task<Void, any Error> { [input, connection] in
-            let loop = await self.reasoningLoop(turnID: turnID)
             recordActivity(.turn(.started, at: Date()))
             defer { recordActivity(.turn(.completed, at: Date())) }
+            // Audio is heard first, inside the turn: the agent is busy while it hears, and what was
+            // said opens the turn as any input does.
+            let opening: TurnOpening
+            switch planned {
+            case .turn(let turnOpening):
+                opening = turnOpening
+            case .hearing(let audio):
+                do {
+                    let heard = try await self.hear(audio, turn: turnID, through: connection)
+                    opening = .received(AgentHistory.Input(content: heard.content, at: Date()))
+                } catch {
+                    let failure =
+                        switch error {
+                        case let runtimeError as AgentRuntimeError: runtimeError
+                        default: AgentRuntimeError.infrastructureFailure("The audio couldn't be heard: \(error)")
+                        }
+                    try? await connection.broadcast(AgentRunUpdate(turn: turnID, event: .runFailed(error: failure, at: Date())))
+                    throw failure
+                }
+            }
+            let delivery: ReplyDelivery =
+                switch speaking {
+                case .toCaller: await self.delivery()
+                case .silent: .written
+                }
+            let loop = await self.reasoningLoop(turnID: turnID, delivery: delivery)
             do {
                 try await loop.run(
                     input,
@@ -394,16 +419,100 @@ public distributed actor Agent: AsyncSequence {
             return result
         }
 
-        try await self.stream(
-            input,
-            through: stream.connection
-        )
+        // The reply is all it gives back, so nothing is spoken for it.
+        try await run(input, opening: Self.opening(of: input), speaking: .silent, through: stream.connection)
         stream.finish()
 
         guard let outcome = try await responseTask.value else {
             throw AgentRuntimeError.modelMisbehavior("Structured turn produced no typed outcome")
         }
         return outcome
+    }
+
+    // MARK: - Hearing and speaking
+
+    /// How a turn opens: as its input says, or by hearing audio it was given.
+    enum Opening {
+        case turn(TurnOpening)
+        case hearing(GivenAudio)
+    }
+
+    /// Audio given to an agent.
+    enum GivenAudio {
+        case recording(AudioRecording)
+        case live(LiveAudio)
+    }
+
+    /// Whether the turn's caller hears its reply spoken.
+    enum Speaking {
+        case toCaller
+        case silent
+    }
+
+    /// How `input` opens a turn: audio is heard first; anything else is read as it is.
+    static func opening<Input: ConvertibleToGeneratedContent>(of input: Input) -> Opening {
+        switch input {
+        case let recording as AudioRecording: .hearing(.recording(recording))
+        case let live as LiveAudio: .hearing(.live(live))
+        default: .turn(.received(AgentHistory.Input(content: input.generatedContent, at: Date())))
+        }
+    }
+
+    /// What was said in `audio`, heard with what the agent hears with, wherever that runs: whoever
+    /// streams the turn sees the words as they come, then what was said.
+    private func hear<Output>(_ audio: GivenAudio, turn turnID: TurnID, through connection: AgentConnection<Output>)
+        async throws(AgentRuntimeError) -> Heard
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        let runtime = actorSystem.agentRuntime
+        let agentID = state.agentID
+        guard let hearing = try await runtime.modelConfiguration(for: agentID).hearing else {
+            throw .configurationError("The agent was given audio, and hears none: it has no hearing.")
+        }
+        let target = SpeechTarget(model: hearing, role: .hearing, agentID: agentID)
+        let heard: Heard
+        do {
+            let runner = try await runtime.speechRunner(for: hearing, of: agentID)
+            switch audio {
+            case .recording(let recording):
+                heard = Heard(transcript: try await runner.hear(recording, for: target), audio: recording.reference)
+            case .live(let live):
+                let partials = HearingConnection(actorSystem: actorSystem) { event in
+                    try? await connection.broadcast(AgentRunUpdate(turn: turnID, event: .heard(event, at: Date())))
+                }
+                heard = Heard(transcript: try await runner.listen(to: live.source, for: target, through: partials), audio: live.reference)
+                withExtendedLifetime(partials) {}
+            }
+        } catch {
+            throw .infrastructureFailure("The audio couldn't be heard: \(error)")
+        }
+        guard heard.transcript.contains(where: { !$0.isWhitespace }) else {
+            throw .infrastructureFailure("Nothing was heard in the audio.")
+        }
+        try? await connection.broadcast(AgentRunUpdate(turn: turnID, event: .heard(.final(heard), at: Date())))
+        return heard
+    }
+
+    /// How a reply reaches a caller who hears it: spoken with the agent's voice, or written only
+    /// when it has none.
+    private func delivery() async -> ReplyDelivery {
+        let runtime = actorSystem.agentRuntime
+        let agentID = state.agentID
+        let system = actorSystem
+        let model: AgentModel
+        do {
+            guard let voice = try await runtime.modelConfiguration(for: agentID).voice else { return .written }
+            model = voice
+        } catch {
+            system.log.warning("The agent's voice couldn't be read: its reply is written only", metadata: ["error": "\(error)"])
+            return .written
+        }
+        return .spoken(
+            ReplyVoice { text, spoken in
+            let runner = try await runtime.speechRunner(for: model, of: agentID)
+            let connection = SpeechConnection(actorSystem: system) { audio, sentence in await spoken(audio, sentence) }
+            try await runner.speak(text, for: SpeechTarget(model: model, role: .voice, agentID: agentID), through: connection)
+            withExtendedLifetime(connection) {}
+        })
     }
 
     /// Whether a turn is open on this actor: the live signal the `AgentObserver` uses.
@@ -564,7 +673,9 @@ public distributed actor Agent: AsyncSequence {
     /// The turn runs under the node's authority, which decides for whoever the turn is for, and
     /// flows into its tool registry and its endpoint. Endpoint creation is scoped to the turn, so no provider resource can carry
     /// authority or configuration across turns.
-    private func reasoningLoop(turnID: TurnID = TurnID()) async -> ReasoningLoop<ContinuousClock> {
+    private func reasoningLoop(turnID: TurnID = TurnID(), delivery: ReplyDelivery = .written) async
+        -> ReasoningLoop<ContinuousClock>
+    {
         let turnAuthority = actorSystem.agentRuntime.authority(actorSystem)
         return ReasoningLoop<ContinuousClock>(
             agentID: state.agentID,
@@ -605,7 +716,8 @@ public distributed actor Agent: AsyncSequence {
             compactionOperation: actorSystem.agentRuntime.compactionOperation,
             assemblePrompt: actorSystem.agentRuntime.assemblePrompt,
             clock: ContinuousClock(),
-            maxToolRounds: actorSystem.agentRuntime.maxToolRounds
+            maxToolRounds: actorSystem.agentRuntime.maxToolRounds,
+            delivery: delivery
         )
     }
 

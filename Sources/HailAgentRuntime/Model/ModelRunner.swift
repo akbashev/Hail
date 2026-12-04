@@ -24,6 +24,15 @@ public enum HailNodeTags {
         #if Llama
             tags.insert(.localModels)
         #endif
+        #if canImport(Speech) && canImport(AVFAudio)
+            tags.insert(.appleSpeech)
+        #endif
+        #if OnDeviceVoices
+            tags.insert(.onDeviceVoices)
+        #endif
+        #if OnDeviceRecognizers
+            tags.insert(.onDeviceRecognizers)
+        #endif
         return tags
     }
 }

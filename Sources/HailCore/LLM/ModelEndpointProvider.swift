@@ -4,13 +4,23 @@ public import ScopedEffect
 public struct ModelConfiguration: Sendable, Hashable {
     public let model: AgentModel
     public let reasoningEffort: ReasoningEffort?
+    /// What the agent hears audio with, such as `parakeet/v3`, `apple/en_US` or
+    /// `openai/gpt-4o-mini-transcribe`: none for an agent that hears none.
+    public let hearing: AgentModel?
+    /// What the agent speaks with, such as `kokoro/en`, `apple/default` or `openai/gpt-4o-mini-tts`:
+    /// none for an agent that doesn't speak.
+    public let voice: AgentModel?
 
     public init(
         model: AgentModel,
-        reasoningEffort: ReasoningEffort? = nil
+        reasoningEffort: ReasoningEffort? = nil,
+        hearing: AgentModel? = nil,
+        voice: AgentModel? = nil
     ) {
         self.model = model
         self.reasoningEffort = reasoningEffort
+        self.hearing = hearing
+        self.voice = voice
     }
 }
 

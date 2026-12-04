@@ -139,8 +139,12 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         case running(ClusterSystem, router: ModelRouter, activeAgents: ActiveAgentIndex)
     }
     private let deliveryTracker: AgentDeliveryTracker
-    private let routerConfiguration: ModelRouterConfiguration
+    let routerConfiguration: ModelRouterConfiguration
     private let modelEndpointProvider: ModelEndpointProvider?
+    /// Speech models the host makes itself, before Hail's own.
+    let speechModelProvider: SpeechModelProvider?
+    /// Speech models each node prepares as it starts, when it can run them.
+    let speechPreparations: [SpeechPreparation]
     /// Host-selected ceiling on tool-call rounds within a single turn.
     /// There is intentionally no runtime fallback: this is an application
     /// safety policy supplied at composition time.
@@ -200,6 +204,8 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         maxToolRounds: Int,
         routerConfiguration: ModelRouterConfiguration,
         modelEndpointProvider: ModelEndpointProvider? = nil,
+        speechModelProvider: SpeechModelProvider? = nil,
+        preparingSpeech speechPreparations: [SpeechPreparation] = [],
         turnToolsProvider: TurnToolsProvider? = nil,
         authority: @escaping @Sendable (ClusterSystem) -> any Authority,
         workspaceProvider: @escaping WorkspaceProvider,
@@ -221,6 +227,8 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         }
         self.routerConfiguration = routerConfiguration
         self.modelEndpointProvider = modelEndpointProvider
+        self.speechModelProvider = speechModelProvider
+        self.speechPreparations = speechPreparations
         self.deliveryTracker = AgentDeliveryTracker()
         self.maxToolRounds = maxToolRounds
         self.modelReasoningPolicy = modelReasoningPolicy
@@ -480,6 +488,7 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
             ActiveAgentIndex(actorSystem: $0)
         }
         self.state = .running(system, router: router, activeAgents: activeAgents)
+        prepareSpeech(on: system)
     }
 
     public func stop(_ system: ClusterSystem) async {
@@ -488,7 +497,7 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
     }
 
     /// Its node and the node's model router, while it runs.
-    private func running() throws(AgentRuntimeError) -> (system: ClusterSystem, router: ModelRouter) {
+    func running() throws(AgentRuntimeError) -> (system: ClusterSystem, router: ModelRouter) {
         guard case .running(let system, let router, _) = state else {
             throw .configurationError("The agent runtime isn't running on a node.")
         }

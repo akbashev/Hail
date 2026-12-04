@@ -27,6 +27,7 @@ Tools are answered inside the turn's model request by the agent's `AgentSession`
 - <doc:ToolsAndEffects>
 - <doc:ComposingTheRuntime>
 - <doc:ModelsAndProviders>
+- <doc:HearingAndSpeaking>
 - <doc:CompactingContext>
 
 ### Agents

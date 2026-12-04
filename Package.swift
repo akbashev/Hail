@@ -14,7 +14,11 @@ let package = Package(
         .library(name: "ScopedEffect", targets: ["ScopedEffect"]),
     ],
     traits: [
-        .trait(name: "Llama", description: "Local GGUF models run by llama.cpp, which builds only for Apple platforms.")
+        .trait(name: "Llama", description: "Local GGUF models run by llama.cpp, which builds only for Apple platforms."),
+        .trait(name: "OnDeviceVoices", description: "Agents speak with Kokoro and Supertonic on the device, with FluidAudio, on Apple platforms."),
+        .trait(
+            name: "OnDeviceRecognizers",
+            description: "Agents hear with Parakeet and Qwen3-ASR on the device, with AnySpeechRecognizer, on Apple platforms."),
     ],
     dependencies: [
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "509.0.0"..<"605.0.0"),
@@ -29,6 +33,12 @@ let package = Package(
             traits: ["AsyncHTTPClient", .trait(name: "Llama", condition: .when(traits: ["Llama"]))]
         ),
         .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.0"),
+        .package(
+            url: "https://github.com/turgai-labs/any-speech-model.git", branch: "main",
+            traits: [
+                .trait(name: "FluidAudio", condition: .when(traits: ["OnDeviceVoices"])),
+                .trait(name: "AnySpeechRecognizer", condition: .when(traits: ["OnDeviceRecognizers"])),
+            ]),
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", from: "1.0.0"),
         .package(url: "https://github.com/apple/swift-system.git", from: "1.5.0"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.6.0"),
@@ -98,6 +108,7 @@ let package = Package(
                 .product(name: "VirtualActors", package: "cluster-virtual-actors"),
                 .product(name: "EventSourcing", package: "cluster-event-sourcing"),
                 .product(name: "AnyLanguageModel", package: "AnyLanguageModel"),
+                .product(name: "AnySpeechModel", package: "any-speech-model"),
                 .product(name: "Logging", package: "swift-log"),
             ],
             swiftSettings: [
@@ -129,6 +140,7 @@ let package = Package(
                 "Hail", "HailCore", "HailModelRuntime", "HailAgentRuntime", "ScopedEffect",
                 .product(name: "EventSourcing", package: "cluster-event-sourcing"),
                 .product(name: "VirtualActors", package: "cluster-virtual-actors"),
+                .product(name: "AnySpeechModel", package: "any-speech-model"),
                 .product(name: "HTTPTypes", package: "swift-http-types"),
             ],
             swiftSettings: [

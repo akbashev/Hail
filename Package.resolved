@@ -1,6 +1,15 @@
 {
-  "originHash" : "076323a854fed739e719c8244779b8bf182180c7c283e16f449a9b94d40bd948",
+  "originHash" : "e82cdc45415ebf9d3b8c00b5291b7f16ef6778071d3c6d0948eed45d02191404",
   "pins" : [
+    {
+      "identity" : "any-speech-model",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/turgai-labs/any-speech-model.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "3664f1ee581c23953dfd8f3188bb562f1fa6657f"
+      }
+    },
     {
       "identity" : "anylanguagemodel",
       "kind" : "remoteSourceControl",

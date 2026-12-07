@@ -41,7 +41,7 @@ struct ChatReply: Codable, Sendable {
 
 extension ChatReply.PartiallyGenerated: Codable {}
 
-let reply: ChatReply = try await scout.respond("Survey the area and report anything unusual.")
+let reply: ChatReply = try await scout.respond(to: "Survey the area and report anything unusual.")
 print(reply.content)
 ```
 
@@ -57,8 +57,8 @@ struct Navigator {
     let scout: Agent
 
     func investigate() async throws -> ChatReply {
-        let report: ChatReply = try await scout.respond("Inspect the signal and report your findings.")
-        return try await brain.respond("The scout reported: \(report.content). Decide what we should do next.")
+        let report: ChatReply = try await scout.respond(to: "Inspect the signal and report your findings.")
+        return try await brain.respond(to: "The scout reported: \(report.content). Decide what we should do next.")
     }
 }
 ```
@@ -67,26 +67,21 @@ Either agent may be on another node or activated after being idle; the calls rem
 
 ### Watch a turn
 
-`AgentStream` shows the turn you started while it runs, typed: the reply so far as `ChatReply.PartiallyGenerated`, the tools it calls, and the reply. Each update names its turn, the id the agent's history keeps it under.
+`streamResponse(to:)` gives the turn as it runs, typed, like Foundation Models': the reply so far as `ChatReply.PartiallyGenerated`, the tools it calls, and the reply. Each update names its turn, the id the agent's history keeps it under, and `collect()` gives the reply.
 
 ```swift
-let stream = AgentStream<ChatReply>(actorSystem: system)
-let updates = Task {
-    for await update in stream.updates {
-        switch update.event {
-        case .toolRequested(let call, _):
-            print("Scout called:", call.name)
-        case .responseRecorded(let reply, _):
-            print("Scout replied:", reply.content)
-        default:
-            break
-        }
+let stream = scout.streamResponse(
+    to: "Inspect the signal and explain how confident you are.", generating: ChatReply.self)
+for try await update in stream {
+    if case .toolRequested(let call, _) = update.event {
+        print("Scout called:", call.name)
     }
 }
-try await stream.send("Inspect the signal and explain how confident you are.", to: scout)
-stream.finish()
-await updates.value
+let response = try await stream.collect()
+print("Scout replied:", response.content.content)
 ```
+
+To say more while it answers, give it a sequence of inputs: each one opens a turn, or joins the one that's running, which then answers all of it.
 
 Anyone can also follow an agent, whoever started its turns. Its activity carries the reply so far as content, which a follower that knows the reply's type reads as its partial:
 

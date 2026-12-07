@@ -83,8 +83,9 @@ public distributed actor Agent: AsyncSequence {
     private var currentStatus = AgentStatus.idle
     /// The turn it's answering, while it is.
     private var current: CurrentTurn?
-    /// What's being given through each connection, taken in the order it came: by the connection's ID.
-    private var arriving: [ClusterSystem.ActorID: Task<CurrentTurn, any Error>] = [:]
+    /// The turn to follow a connection's own, once that's over: what was said through it after its
+    /// turn settled on an answer. By the connection's ID.
+    private var following: [ClusterSystem.ActorID: Following] = [:]
     /// The agent's session, between turns: its scopes, as the last turn left them, for the next
     /// to continue in. A turn holds it while it runs.
     private var session: AgentSession?
@@ -160,8 +161,9 @@ public distributed actor Agent: AsyncSequence {
                 Task {
                     defer { stream.finish() }
                     do {
-                        try await self.wait(
-                            for: try await self.begin(turn.input.content, opening: .resumed(turn), through: stream.connection))
+                        try await self.begin(
+                            turn.input.content, opening: .resumed(turn), turn: turn.id, through: stream.connection
+                        ).task.value
                     } catch {
                         actorSystem.log.error(
                             "Interrupted turn replay failed",
@@ -305,70 +307,97 @@ public distributed actor Agent: AsyncSequence {
 
     // MARK: - Distributed API
 
-    /// Runs one streaming turn for a captured turn input. Live updates and the final
-    /// response are delivered through the provided connection.
-    ///
-    /// The final generated value is emitted as a
-    /// `.responseRecorded` update on the connection; callers that only need the
-    /// final result use ``respond(_:)`` instead.
-    ///
-    /// Given through a connection whose turn is running, it joins that turn: the turn answers all
-    /// that was said through it. Given through another connection while a turn runs, it's refused,
-    /// as the agent's busy. It returns once the turn it's in has ended; a caller that stops waiting
-    /// stops the turn.
-    public distributed func stream<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+    /// Something given to the agent through `connection`, its caller's inbox: it opens a turn, or
+    /// joins the one the agent is answering through that connection. It returns as soon as the agent
+    /// has it, with the turn it's in: everything the turn does arrives on `connection`, its end
+    /// among it. Given through another connection while the agent answers, it's refused, as the
+    /// agent's busy. Callers use ``streamResponse(to:generating:)`` or ``respond(to:)``.
+    distributed func receive<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
         _ input: Input,
         through connection: AgentConnection<Output>
-    ) async throws
-    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        // What's given through one connection is taken in the order it came: into the turn it's
-        // answering there, or as a turn of its own.
-        let before = arriving[connection.id]
-        let taking = Task { () throws -> CurrentTurn in
-            _ = try? await before?.value
-            return try await self.take(input, through: connection)
-        }
-        arriving[connection.id] = taking
-        defer { if arriving[connection.id] == taking { arriving[connection.id] = nil } }
-        try await wait(for: try await taking.value)
-    }
-
-    /// Takes what's given through `connection`: into the turn it's answering there, while that turn
-    /// still takes more; otherwise as a turn of its own.
-    private func take<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
-        _ input: Input,
-        through connection: AgentConnection<Output>
-    ) async throws -> CurrentTurn
+    ) async throws -> TurnID
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
         let said = AgentHistory.Input(content: input.generatedContent, at: Date())
-        if let turn = current, turn.connection == connection.id {
+        while let turn = current, turn.connection == connection.id {
             switch try await turn.said(said) {
             case .joined:
-                return turn
+                return turn.turn
             case .settled:
-                // Its turn has its answer, and is ending: this opens the next, once it's over.
-                _ = try? await turn.ended.value
+                // Its turn has its answer, and is ending. This is for the next: the one to follow
+                // it, which it opens; or, when one follows already, that one, once it's open.
+                guard following[connection.id] != nil else {
+                    return follow(turn, with: input, said: said, through: connection)
+                }
+                _ = await turn.task.result
             }
         }
-        return try await begin(input, opening: .received(said), through: connection)
+        return try await begin(input, opening: .received(said), turn: TurnID(), through: connection).turn
     }
 
-    /// The turn it's answering: the connection it answers through, how to give it more said through
-    /// that connection, its work, and its end, once the agent is idle again after it.
+    /// Stops `turn`: the one it's answering, or one waiting to open. It ends cancelled.
+    distributed func stop(_ turn: TurnID) async {
+        if let current, current.turn == turn {
+            await current.stop()
+        } else if let (connection, next) = following.first(where: { $0.value.turn == turn }) {
+            following[connection] = nil
+            await next.cancelled()
+        }
+    }
+
+    /// The turn to follow `turn`, which has its answer: its ID now, and opened with `input` once
+    /// `turn` is over, by the task that ends it. Whoever gave it isn't kept waiting for that.
+    private func follow<Input: Codable & Sendable, Output>(
+        _ turn: CurrentTurn,
+        with input: Input,
+        said: AgentHistory.Input,
+        through connection: AgentConnection<Output>
+    ) -> TurnID
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        let next = TurnID()
+        let failed: @Sendable (AgentRuntimeError) async -> Void = { error in
+            try? await connection.broadcast(AgentRunUpdate(turn: next, event: .runFailed(error: error, at: Date())))
+        }
+        following[connection.id] = Following(
+            turn: next,
+            open: {
+                do {
+                    _ = try await self.begin(input, opening: .received(said), turn: next, through: connection)
+                } catch {
+                    await failed((error as? AgentRuntimeError) ?? .infrastructureFailure("\(error)"))
+                }
+            },
+            cancelled: { await failed(.cancelled) })
+        return next
+    }
+
+    /// The turn it's answering: which turn, the connection it answers through, how to give it more
+    /// said through that connection, how to stop it, and its one task, which answers it and then
+    /// leaves the agent idle.
     private struct CurrentTurn {
+        let turn: TurnID
         let connection: ClusterSystem.ActorID
         let said: @Sendable (AgentHistory.Input) async throws -> Joining
-        let work: Task<Void, any Error>
-        let ended: Task<Void, any Error>
+        let stop: @Sendable () async -> Void
+        let task: Task<Void, any Error>
+    }
+
+    /// A turn to follow a connection's own: its ID, how it opens, and how it ends if it's stopped
+    /// before it does.
+    private struct Following {
+        let turn: TurnID
+        let open: @Sendable () async -> Void
+        let cancelled: @Sendable () async -> Void
     }
 
     /// Opens a turn, when it's idle: asked while it's doing something, it says it's busy. The turn
     /// is in the history before it's answered, so what's said through its connection meanwhile
-    /// joins it; a turn left open is one a crash interrupted. Its turn answers it, and once that's
-    /// over the agent compacts its history if the turn left it past the threshold, and is idle again.
+    /// joins it; a turn left open is one a crash interrupted. One task answers it, then compacts the
+    /// history if the turn left it past the threshold, leaves the agent idle, and opens the turn
+    /// that follows it, if one does.
     private func begin<Input: Codable & Sendable, Output>(
         _ input: Input,
         opening: TurnOpening,
+        turn id: TurnID,
         through connection: AgentConnection<Output>
     ) async throws -> CurrentTurn
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
@@ -379,7 +408,7 @@ public distributed actor Agent: AsyncSequence {
         switch opening {
         case .received(let said):
             do {
-                try await emitReasoningEvent(.history(.received(said, turn: TurnID())))
+                try await emitReasoningEvent(.history(.received(said, turn: id)))
             } catch {
                 setStatus(.idle)
                 throw error
@@ -413,64 +442,53 @@ public distributed actor Agent: AsyncSequence {
                 }
             }
         )
-        let work = Task<Void, any Error> { try await turn.run() }
-        // After the turn, its history is compacted if it's past the threshold: whoever watches has
-        // the reply already, and the agent is idle once that's done, however the turn ended.
-        let ended = Task<Void, any Error> {
-            let answered = await work.result
+        // The turn's one task. It isn't cancelled: a turn is stopped by telling it so, and what
+        // follows it, compaction and the next turn, goes on.
+        let task = Task<Void, any Error> {
+            let answered: Result<Void, any Error>
+            do {
+                try await turn.run()
+                answered = .success(())
+            } catch {
+                answered = .failure(error)
+            }
             await self.reasoningLoop().compactAfterTurn(compacting: { await self.setStatus(.busy(.compacting)) })
-            if self.current?.connection == connection.id { self.current = nil }
+            if self.current?.turn == open.id { self.current = nil }
             self.setStatus(.idle)
+            if let next = self.following.removeValue(forKey: connection.id) { await next.open() }
             try answered.get()
         }
         let opened = CurrentTurn(
-            connection: connection.id, said: { said in try await turn.said(said) }, work: work, ended: ended)
+            turn: open.id, connection: connection.id, said: { said in try await turn.said(said) },
+            stop: { try? await turn.stop() }, task: task)
         current = opened
         return opened
     }
 
-    /// Returns once `turn` is over and the agent idle after it, throwing what the turn ended with. A
-    /// caller that stops waiting stops the turn: its cancellation reaches it, as it reaches any call
-    /// it awaits.
-    private func wait(for turn: CurrentTurn) async throws {
-        try await withTaskCancellationHandler {
-            try await turn.ended.value
+    /// Its reply to `input`, as one call, like Foundation Models' `respond(to:)`: the turn runs
+    /// here, on its node, and only the reply goes back to whoever asked. A caller that stops waiting
+    /// stops the turn. Callers that want what the turn does on the way use
+    /// ``streamResponse(to:generating:)``.
+    public distributed func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+        to input: Input
+    ) async throws -> Output
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        let replies = TurnReplies<Output>()
+        let connection = AgentConnection<Output>(actorSystem: actorSystem) { update in replies.saw(update) }
+        let turn = try await receive(input, through: connection)
+        return try await withTaskCancellationHandler {
+            try await replies.reply(of: turn)
         } onCancel: {
-            turn.work.cancel()
+            Task { await self.stop(turn) }
         }
     }
 
-    /// Runs a structured turn and returns the final typed value.
-    ///
-    /// This is a convenience over ``stream(_:through:)`` that ignores live
-    /// updates and returns only the final result.
+    @available(*, deprecated, renamed: "respond(to:)")
     public distributed func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
         _ input: Input
     ) async throws -> Output
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        let stream = AgentStream<Output>(actorSystem: actorSystem)
-        defer { stream.finish() }
-
-        let responseTask = Task<Output?, any Error> {
-            var result: Output?
-            for await update in stream.updates {
-                if case .responseRecorded(let content, _) = update.event {
-                    result = content
-                }
-            }
-            return result
-        }
-
-        try await self.stream(
-            input,
-            through: stream.connection
-        )
-        stream.finish()
-
-        guard let outcome = try await responseTask.value else {
-            throw AgentRuntimeError.modelMisbehavior("Structured turn produced no typed outcome")
-        }
-        return outcome
+        try await respond(to: input)
     }
 
     /// Whether a turn is open on this actor: the live signal the `AgentObserver` uses.

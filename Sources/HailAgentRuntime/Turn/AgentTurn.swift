@@ -12,9 +12,9 @@ enum Joining: Codable, Sendable, Equatable {
 
 /// One of an agent's turns, while it runs: on the agent's node, made by the agent as the turn opens
 /// and gone once it's over. Everything about the turn comes to it, as what it's sent: more said by
-/// whoever it answers, and the model's answer, which it settles on or asks again for. Everything it
-/// does goes to its caller from it, in order, as much at once as waited while the caller took the
-/// last: the turn never waits on its caller.
+/// whoever it answers, the model's answer, which it settles on or asks again for, and being
+/// stopped. Everything it does goes to its caller from it, in order, as much at once as waited
+/// while the caller took the last: the turn never waits on its caller.
 ///
 /// The journal stays the agent's: the turn has the agent record what happens, and keeps no history
 /// of its own.
@@ -37,6 +37,13 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
         case settled
     }
 
+    /// How a part of the turn's work ended.
+    private enum Ending: Sendable {
+        case answered(Result<Void, any Error>)
+        case stopped
+        case sent
+    }
+
     private let turn: TurnID
     private let caller: AgentConnection<Output>
     private let record: @Sendable (AgentEvent) async throws(AgentRuntimeError) -> Void
@@ -45,12 +52,16 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     private var phase = Phase.asking
     /// How often more was said in it, as its history records it.
     private var said: Int
-    /// The last of what was said being recorded: what's said after waits for it, and settling for
-    /// all of it.
-    private var recording: Task<Void, any Error>?
+    /// How much of what was said is being recorded now, and who waits for none to be.
+    private var recording = 0
+    private var settling: [CheckedContinuation<Void, Never>] = []
     private var outbox = Outbox<Output>()
-    /// What's waiting going to its caller, while it does.
-    private var sending: Task<Void, Never>?
+    /// Tells the sender something waits for the caller; finished once nothing more will.
+    private let waits: AsyncStream<Void>
+    private let wake: AsyncStream<Void>.Continuation
+    /// Tells the turn to stop.
+    private let stops: AsyncStream<Void>
+    private let stopping: AsyncStream<Void>.Continuation
 
     init(
         actorSystem: ClusterSystem,
@@ -66,22 +77,63 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
         self.said = said
         self.record = record
         self.answering = answering
+        (waits, wake) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        (stops, stopping) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     }
 
-    /// Answers the turn. It returns once all it did has reached its caller, throwing what the turn
-    /// ended with; cancelled, it stops the turn.
+    /// Answers the turn: its loop, and the sending of what it does to its caller, side by side. It
+    /// returns once the loop is over and all it did has reached the caller, throwing what the turn
+    /// ended with.
     distributed func run() async throws {
         // The loop sends here, on this node: each update a local call that hands it to the outbox.
         let relay = AgentConnection<Output>(actorSystem: actorSystem) { update in
             await self.deliver(update)
         }
-        do {
-            try await answering(relay) { heard in await self.settle(heard) }
-        } catch {
-            await delivered()
-            throw error
+        let (answering, waits, wake, stops) = (answering, waits, wake, stops)
+        let answered = await withTaskGroup(of: Ending.self) { work -> Result<Void, any Error> in
+            work.addTask {
+                // The loop, until it's over or the turn is stopped, which cancels it.
+                let answered = await withTaskGroup(of: Ending.self) { loop -> Result<Void, any Error> in
+                    loop.addTask {
+                        do {
+                            try await answering(relay) { heard in await self.settle(heard) }
+                            return .answered(.success(()))
+                        } catch {
+                            return .answered(.failure(error))
+                        }
+                    }
+                    loop.addTask {
+                        for await _ in stops { return .stopped }
+                        return .stopped
+                    }
+                    var result = Result<Void, any Error>.failure(CancellationError())
+                    for await ending in loop {
+                        if case .answered(let answered) = ending { result = answered }
+                        loop.cancelAll()
+                    }
+                    return result
+                }
+                // Nothing more will wait for the caller: the sender sends what does, and is done.
+                wake.finish()
+                return .answered(answered)
+            }
+            work.addTask {
+                for await _ in waits { await self.sendWaiting() }
+                await self.sendWaiting()
+                return .sent
+            }
+            var result = Result<Void, any Error>.failure(CancellationError())
+            for await ending in work {
+                if case .answered(let answered) = ending { result = answered }
+            }
+            return result
         }
-        await delivered()
+        try answered.get()
+    }
+
+    /// Stops the turn: its loop is cancelled, and it ends cancelled.
+    distributed func stop() {
+        stopping.yield()
     }
 
     /// More said by whoever the turn answers: it joins the turn while it's asking its model, its
@@ -89,16 +141,17 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     /// next turn.
     distributed func said(_ input: AgentHistory.Input) async throws -> Joining {
         guard case .asking = phase else { return .settled }
-        let before = recording
-        let recorded = Task {
-            _ = try? await before?.value
-            try await record(.history(.said(input)))
-            said += 1
-            outbox.add(AgentRunUpdate(turn: turn, event: .received(input, at: input.at)))
-            send()
+        recording += 1
+        defer {
+            recording -= 1
+            if recording == 0 {
+                for waiting in settling { waiting.resume() }
+                settling = []
+            }
         }
-        recording = recorded
-        try await recorded.value
+        try await record(.history(.said(input)))
+        said += 1
+        deliver(AgentRunUpdate(turn: turn, event: .received(input, at: input.at)))
         return .joined
     }
 
@@ -107,9 +160,8 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     distributed func settle(_ heard: Int) async -> Settling {
         // Nothing is awaited between the last recording and the answer: what's said meanwhile is
         // counted, or finds the turn settled.
-        while let pending = recording {
-            _ = try? await pending.value
-            if recording == pending { recording = nil }
+        while recording > 0 {
+            await withCheckedContinuation { settling.append($0) }
         }
         guard said == heard else { return .heardMore(said) }
         phase = .settled
@@ -119,27 +171,16 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     /// `update`, for the caller: it waits behind what came before it, and goes when it can.
     distributed func deliver(_ update: AgentRunUpdate<Output>) {
         outbox.add(update)
-        send()
+        wake.yield()
     }
 
-    /// Sends what's waiting to the caller, all at once, while anything is: one send at a time, in
-    /// order. A caller that stopped listening misses what it isn't sent; the turn goes on.
-    private func send() {
-        guard sending == nil else { return }
-        sending = Task {
-            while true {
-                let waiting = outbox.take()
-                guard !waiting.isEmpty else {
-                    sending = nil
-                    return
-                }
-                try? await caller.broadcast(waiting)
-            }
+    /// Sends what's waiting to the caller, all at once, until nothing is. A caller that stopped
+    /// listening misses what it isn't sent; the turn goes on.
+    distributed func sendWaiting() async {
+        while true {
+            let waiting = outbox.take()
+            guard !waiting.isEmpty else { return }
+            try? await caller.broadcast(waiting)
         }
-    }
-
-    /// Returns once nothing is waiting for the caller.
-    private func delivered() async {
-        while let current = sending { await current.value }
     }
 }

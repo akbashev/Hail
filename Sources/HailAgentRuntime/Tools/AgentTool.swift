@@ -133,7 +133,7 @@ public struct AgentTool {
             let logger = system.log
             let deliveryID = await system.agentRuntime.enqueueDelivery {
                 do {
-                    let _: String = try await other.respond(messageText)
+                    let _: String = try await other.respond(to: messageText)
                 } catch {
                     logger.error(
                         "Asynchronous agent delivery failed",

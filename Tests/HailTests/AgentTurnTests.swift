@@ -15,27 +15,28 @@ import VirtualActors
 /// does comes back. What they say while it answers joins the turn it's answering.
 @Suite("Agent turns", .serialized)
 struct AgentTurnTests {
-    @Test("more said through the same connection while it answers joins the turn, and the answer answers all of it")
+    @Test("more given while a turn runs joins the turn, and the reply answers all of it")
     func moreSaidJoinsTheTurn() async throws {
         let model = Listens()
-        try await withAgent(model: model) { agent, system in
-            let caller = Caller(system)
+        try await withAgent(model: model) { agent, _ in
             model.holdNext()
-            let first = Task { try await agent.stream("Find me a flight to Rome", through: caller.output) }
+            let (inputs, sender) = AsyncStream.makeStream(of: String.self)
+            let stream = agent.streamResponse(to: inputs, generating: String.self)
+            let reading = Task { try await Self.read(stream) }
+            sender.yield("Find me a flight to Rome")
             try await model.until { $0 == 1 }
-            let second = Task { try await agent.stream("and a hotel near the station", through: caller.output) }
+            sender.yield("and a hotel near the station")
             try await Self.until(within: .seconds(5)) { try await Self.said(inOpenTurnOf: agent) }
+            sender.finish()
             model.letGo()
-            try await first.value
-            try await second.value
-            let updates = await caller.untilTurnEnds()
+            let updates = try await reading.value
+            let response = try await stream.collect()
 
             // One turn: everything on it is of the same turn. The first answer was discarded, and
-            // the caller told so.
-            #expect(Set(updates.map(\.turn)).count == 1)
+            // the reader told so.
+            #expect(Set(updates.map(\.turn)) == [response.turn])
             #expect(updates.contains { if case .modelOutputDiscarded = $0.event { true } else { false } })
-            let reply = updates.compactMap { if case .responseRecorded(let content, _) = $0.event { content } else { nil } }
-            #expect(reply == ["Answered: Find me a flight to Rome | and a hotel near the station"])
+            #expect(response.content == "Answered: Find me a flight to Rome | and a hotel near the station")
             // The model was asked again, with what was said meanwhile.
             #expect(model.asked.last == ["Find me a flight to Rome", "and a hotel near the station"])
             let history = try await agent.history()
@@ -44,73 +45,99 @@ struct AgentTurnTests {
         }
     }
 
-    @Test("what's said after a turn is answered opens the next")
+    @Test("what's given after a turn is answered opens the next, on the same stream")
     func afterATurnTheNextOpens() async throws {
-        try await withAgent(model: Listens()) { agent, system in
-            let caller = Caller(system)
-            try await agent.stream("Hi", through: caller.output)
-            let first = await caller.untilTurnEnds()
-            try await agent.stream("Book it", through: caller.output)
-            let second = await caller.untilTurnEnds()
-            #expect(Set(first.map(\.turn)).isDisjoint(with: Set(second.map(\.turn))))
+        try await withAgent(model: Listens()) { agent, _ in
+            let (inputs, sender) = AsyncStream.makeStream(of: String.self)
+            let stream = agent.streamResponse(to: inputs, generating: String.self)
+            sender.yield("Hi")
+            var replies: [String] = []
+            var turns: Set<TurnID> = []
+            for try await update in stream {
+                turns.insert(update.turn)
+                guard case .runCompleted = update.event else {
+                    if case .responseRecorded(let reply, _) = update.event { replies.append(reply) }
+                    continue
+                }
+                if replies.count == 1 { sender.yield("Book it") } else { sender.finish() }
+            }
+            #expect(replies == ["Answered: Hi", "Answered: Hi | Book it"])
+            #expect(turns.count == 2)
             #expect(try await agent.history().closed.count == 2)
         }
     }
 
-    @Test("a caller who stops waiting stops the turn")
-    func stoppingWaitingCancelsTheTurn() async throws {
+    @Test("a response to one input ends when it's answered")
+    func oneInput() async throws {
+        try await withAgent(model: Listens()) { agent, _ in
+            let response = try await agent.streamResponse(to: "Hello", generating: String.self).collect()
+            #expect(response.content == "Answered: Hello")
+        }
+    }
+
+    @Test("a reader who stops reading stops the turn")
+    func stoppingReadingStopsTheTurn() async throws {
         let model = Listens()
-        try await withAgent(model: model) { agent, system in
-            let caller = Caller(system)
+        try await withAgent(model: model) { agent, _ in
             model.holdNext()
-            let call = Task { try await agent.stream("Tell me everything", through: caller.output) }
+            let stream = agent.streamResponse(to: "Tell me everything", generating: String.self)
+            let reading = Task { try await Self.read(stream) }
             try await model.until { $0 == 1 }
-            call.cancel()
-            await #expect(throws: AgentRuntimeError.cancelled) { try await call.value }
-            guard case .cancelled? = try await agent.history().closed.last?.outcome else {
-                Issue.record("The turn wasn't cancelled: \(try await agent.history().closed.last?.outcome as Any)")
-                return
+            reading.cancel()
+            _ = try? await reading.value
+            try await Self.until(within: .seconds(5)) {
+                if case .cancelled? = try await agent.history().closed.last?.outcome { true } else { false }
             }
+            // The agent is idle again after it, and answers the next.
+            model.letGo()
+            try await Self.until(within: .seconds(5)) { try await !agent.isWorking }
         }
     }
 
     @Test("while it answers one caller, another is told it's busy")
     func anotherCallerIsBusy() async throws {
         let model = Listens()
-        try await withAgent(model: model) { agent, system in
-            let first = Caller(system)
+        try await withAgent(model: model) { agent, _ in
             model.holdNext()
-            let call = Task { try await agent.stream("Find me a flight", through: first.output) }
+            let stream = agent.streamResponse(to: "Find me a flight", generating: String.self)
+            let reading = Task { try await Self.read(stream) }
             try await model.until { $0 == 1 }
 
-            let second = Caller(system)
             await #expect(throws: AgentRuntimeError.busy(.responding)) {
-                try await agent.stream("Me too", through: second.output)
+                _ = try await agent.streamResponse(to: "Me too", generating: String.self).collect()
             }
             await #expect(throws: AgentRuntimeError.busy(.responding)) {
-                let _: String = try await agent.respond("And me")
+                let _: String = try await agent.respond(to: "And me")
             }
             model.letGo()
-            try await call.value
+            _ = try await reading.value
+        }
+    }
+
+    @Test("respond gives the reply, the turn run where the agent is")
+    func respondGivesTheReply() async throws {
+        try await withAgent(model: Listens()) { agent, _ in
+            let reply: String = try await agent.respond(to: "Hi")
+            #expect(reply == "Answered: Hi")
         }
     }
 
     @Test("a caller on another node joins a turn the same way")
     func acrossNodes() async throws {
         let model = Listens()
-        try await withTwoNodes(model: model) { agent, callerNode, _, _ in
-            let caller = Caller(callerNode)
+        try await withTwoNodes(model: model) { agent, _, _, _ in
             model.holdNext()
-            let first = Task { try await agent.stream("Find me a flight to Rome", through: caller.output) }
+            let (inputs, sender) = AsyncStream.makeStream(of: String.self)
+            let stream = agent.streamResponse(to: inputs, generating: String.self)
+            let reading = Task { try await Self.read(stream) }
+            sender.yield("Find me a flight to Rome")
             try await model.until { $0 == 1 }
-            let second = Task { try await agent.stream("and a hotel near the station", through: caller.output) }
+            sender.yield("and a hotel near the station")
             try await Self.until(within: .seconds(5)) { try await Self.said(inOpenTurnOf: agent) }
+            sender.finish()
             model.letGo()
-            try await first.value
-            try await second.value
-            let updates = await caller.untilTurnEnds()
-            let reply = updates.compactMap { if case .responseRecorded(let content, _) = $0.event { content } else { nil } }
-            #expect(reply == ["Answered: Find me a flight to Rome | and a hotel near the station"])
+            _ = try await reading.value
+            #expect(try await stream.collect().content == "Answered: Find me a flight to Rome | and a hotel near the station")
         }
     }
 
@@ -123,12 +150,15 @@ struct AgentTurnTests {
                 try await Task.sleep(for: .milliseconds(100))
                 received.add(update)
             }
-            try await agent.stream("Write it out", through: slow)
+            _ = try await agent.receive("Write it out", through: slow)
+            try await Self.until(within: .seconds(10)) {
+                received.updates.contains { if case .runCompleted = $0.event { true } else { false } }
+            }
 
             // The model wrote all of it while the caller was still taking the first updates.
             #expect(try #require(model.writing) < .milliseconds(1_500))
             // The caller got fewer partials than were written, the newest last, then the reply and
-            // the turn's end, all before its call returned.
+            // the turn's end.
             let partials = received.updates.compactMap { if case .modelOutputPartialUpdated(let text, _) = $0.event { text } else { nil } }
             #expect(partials.count < 30)
             #expect(partials.last == Writes.text(upTo: 30))
@@ -152,6 +182,13 @@ struct AgentTurnTests {
         let waiting = outbox.take()
         #expect(waiting.map { if case .modelOutputPartialUpdated(let text, _) = $0.event { text } else { "status" } } == ["ab", "status", "abcd"])
         #expect(outbox.take().isEmpty)
+    }
+
+    /// Everything a stream gives, until it ends.
+    static func read(_ stream: Agent.ResponseStream<String>) async throws -> [AgentRunUpdate<String>] {
+        var updates: [AgentRunUpdate<String>] = []
+        for try await update in stream { updates.append(update) }
+        return updates
     }
 
     /// Whether more was said in the turn `agent` is answering.
@@ -239,33 +276,6 @@ struct AgentTurnTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         try #require(try await condition())
-    }
-}
-
-/// A caller's side: its stream, and what has come back on it.
-actor Caller {
-    nonisolated let output: AgentConnection<String>
-    private var received: AsyncStream<AgentRunUpdate<String>>.Iterator
-
-    init(_ system: ClusterSystem) {
-        let (updates, continuation) = AsyncStream.makeStream(of: AgentRunUpdate<String>.self)
-        self.output = AgentConnection(actorSystem: system) { continuation.yield($0) }
-        self.received = updates.makeAsyncIterator()
-    }
-
-    /// What came back until a turn ended: answered, failed or cancelled.
-    func untilTurnEnds() async -> [AgentRunUpdate<String>] {
-        var collected: [AgentRunUpdate<String>] = []
-        var iterator = received
-        defer { received = iterator }
-        while let update = await iterator.next(isolation: self) {
-            collected.append(update)
-            switch update.event {
-            case .runCompleted, .runFailed: return collected
-            default: continue
-            }
-        }
-        return collected
     }
 }
 

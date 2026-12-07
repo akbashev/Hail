@@ -147,7 +147,8 @@ func inputEntry(_ input: AgentHistory.Input) -> Transcript.Entry {
     .prompt(.init(segments: transcriptSegments(input.content)))
 }
 
-/// A turn as the model sees it: what was said, then each call and its result.
+/// A turn as the model sees it: what was said, then each call and its result, and what more was
+/// said while it ran, in the order it happened.
 func turnEntries(input: AgentHistory.Input, steps: [AgentHistory.Step], _ shown: Landings.InTurn) -> [Transcript.Entry]
 {
     [inputEntry(input)]
@@ -159,6 +160,8 @@ func turnEntries(input: AgentHistory.Input, steps: [AgentHistory.Step], _ shown:
                 .toolOutput(.init(id: result.toolCallID, toolName: result.name, segments: resultSegments(result)))
             case .noticed(let notice, _):
                 .prompt(.init(segments: [.text(.init(content: notice.words))]))
+            case .said(let more):
+                inputEntry(more)
             }
         }
 }

@@ -59,6 +59,8 @@ public struct AgentHistory: Codable, Sendable, Equatable {
                 earlier: earlier, closed: closed, open: try openTurn().adding(.resulted(result, at: at)))
         case .noticed(let notice, let at):
             return AgentHistory(earlier: earlier, closed: closed, open: try openTurn().adding(.noticed(notice, at: at)))
+        case .said(let input):
+            return AgentHistory(earlier: earlier, closed: closed, open: try openTurn().adding(.said(input)))
         case .replied(let reply):
             return try closing(as: .replied(reply))
         case .failed(let failure):
@@ -207,6 +209,8 @@ extension AgentHistory {
         case resulted(ToolResult, at: Date)
         /// What the runtime told the model in the turn, as the model was told it.
         case noticed(Notice, at: Date)
+        /// More that whoever the turn answers said while it ran: part of what it answers.
+        case said(Input)
 
         /// The page a result landed on.
         public var landed: ToolPageAddress? {
@@ -350,6 +354,8 @@ extension AgentHistory {
         case resulted(ToolResult, at: Date)
         /// The runtime told the model something in the open turn.
         case noticed(Notice, at: Date)
+        /// Whoever the open turn answers said more while it ran.
+        case said(Input)
         case replied(Reply)
         case failed(Failure)
         case cancelled(at: Date)

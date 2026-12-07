@@ -28,6 +28,12 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     public distributed func broadcast(_ update: AgentRunUpdate<Output>) async throws {
         try await onUpdate(update)
     }
+
+    /// `updates`, handed over in one call, each in turn as if sent alone: a turn sends what's waited
+    /// while its caller took the last of them.
+    public distributed func broadcast(_ updates: [AgentRunUpdate<Output>]) async throws {
+        for update in updates { try await onUpdate(update) }
+    }
 }
 
 /// Local convenience wrapper that exposes an `AsyncStream` of ``AgentRunUpdate``

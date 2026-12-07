@@ -81,6 +81,10 @@ public distributed actor Agent: AsyncSequence {
     /// another `stream`/`respond` could start a second turn over the same history: one asked while
     /// it isn't idle says it's busy, and whoever asked decides what to do.
     private var currentStatus = AgentStatus.idle
+    /// The turn it's answering, while it is.
+    private var current: CurrentTurn?
+    /// What's being given through each connection, taken in the order it came: by the connection's ID.
+    private var arriving: [ClusterSystem.ActorID: Task<CurrentTurn, any Error>] = [:]
     /// The agent's session, between turns: its scopes, as the last turn left them, for the next
     /// to continue in. A turn holds it while it runs.
     private var session: AgentSession?
@@ -156,7 +160,8 @@ public distributed actor Agent: AsyncSequence {
                 Task {
                     defer { stream.finish() }
                     do {
-                        try await self.run(turn.input.content, opening: .resumed(turn), through: stream.connection)
+                        try await self.wait(
+                            for: try await self.begin(turn.input.content, opening: .resumed(turn), through: stream.connection))
                     } catch {
                         actorSystem.log.error(
                             "Interrupted turn replay failed",
@@ -306,71 +311,133 @@ public distributed actor Agent: AsyncSequence {
     /// The final generated value is emitted as a
     /// `.responseRecorded` update on the connection; callers that only need the
     /// final result use ``respond(_:)`` instead.
+    ///
+    /// Given through a connection whose turn is running, it joins that turn: the turn answers all
+    /// that was said through it. Given through another connection while a turn runs, it's refused,
+    /// as the agent's busy. It returns once the turn it's in has ended; a caller that stops waiting
+    /// stops the turn.
     public distributed func stream<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
         _ input: Input,
         through connection: AgentConnection<Output>
     ) async throws
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        try await run(
-            input, opening: .received(AgentHistory.Input(content: input.generatedContent, at: Date())),
-            through: connection)
+        // What's given through one connection is taken in the order it came: into the turn it's
+        // answering there, or as a turn of its own.
+        let before = arriving[connection.id]
+        let taking = Task { () throws -> CurrentTurn in
+            _ = try? await before?.value
+            return try await self.take(input, through: connection)
+        }
+        arriving[connection.id] = taking
+        defer { if arriving[connection.id] == taking { arriving[connection.id] = nil } }
+        try await wait(for: try await taking.value)
     }
 
-    /// Runs one turn, when it's idle: asked while it's doing something, it says it's busy. The loop
-    /// records how the turn opens and how it ends; a turn left open is one a crash interrupted. It
-    /// returns once it's idle again, its history compacted if the turn left it past the threshold:
-    /// one asked again by whoever it answered finds it ready.
-    private func run<Input: Codable & Sendable, Output>(
+    /// Takes what's given through `connection`: into the turn it's answering there, while that turn
+    /// still takes more; otherwise as a turn of its own.
+    private func take<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+        _ input: Input,
+        through connection: AgentConnection<Output>
+    ) async throws -> CurrentTurn
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        let said = AgentHistory.Input(content: input.generatedContent, at: Date())
+        if let turn = current, turn.connection == connection.id {
+            switch try await turn.said(said) {
+            case .joined:
+                return turn
+            case .settled:
+                // Its turn has its answer, and is ending: this opens the next, once it's over.
+                _ = try? await turn.ended.value
+            }
+        }
+        return try await begin(input, opening: .received(said), through: connection)
+    }
+
+    /// The turn it's answering: the connection it answers through, how to give it more said through
+    /// that connection, its work, and its end, once the agent is idle again after it.
+    private struct CurrentTurn {
+        let connection: ClusterSystem.ActorID
+        let said: @Sendable (AgentHistory.Input) async throws -> Joining
+        let work: Task<Void, any Error>
+        let ended: Task<Void, any Error>
+    }
+
+    /// Opens a turn, when it's idle: asked while it's doing something, it says it's busy. The turn
+    /// is in the history before it's answered, so what's said through its connection meanwhile
+    /// joins it; a turn left open is one a crash interrupted. Its turn answers it, and once that's
+    /// over the agent compacts its history if the turn left it past the threshold, and is idle again.
+    private func begin<Input: Codable & Sendable, Output>(
         _ input: Input,
         opening: TurnOpening,
         through connection: AgentConnection<Output>
-    ) async throws
+    ) async throws -> CurrentTurn
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
         // Checked and set with nothing awaited between: no second turn starts over this one.
         if case .busy(let busy) = currentStatus { throw AgentRuntimeError.busy(busy) }
         setStatus(.busy(.responding))
-        let turnID: TurnID =
-            switch opening {
-            case .received: TurnID()
-            case .resumed(let turn): turn.id
-            }
-        let workTask = Task<Void, any Error> { [input, connection] in
-            let loop = await self.reasoningLoop(turnID: turnID)
-            recordActivity(.turn(.started, at: Date()))
-            defer { recordActivity(.turn(.completed, at: Date())) }
+        let open: AgentHistory.OpenTurn
+        switch opening {
+        case .received(let said):
             do {
-                try await loop.run(
-                    input,
-                    opening: opening,
-                    through: connection
-                )
-            } catch let loopError as ReasoningLoopError {
-                switch loopError {
-                case .failureNotEmitted(let runtimeError), .failed(let runtimeError):
-                    throw runtimeError
+                try await emitReasoningEvent(.history(.received(said, turn: TurnID())))
+            } catch {
+                setStatus(.idle)
+                throw error
+            }
+            guard let opened = state.history.open else {
+                setStatus(.idle)
+                throw AgentRuntimeError.infrastructureFailure("The turn didn't open")
+            }
+            open = opened
+        case .resumed(let turn):
+            open = turn
+        }
+        let turn = AgentTurn<Output>(
+            actorSystem: actorSystem,
+            turn: open.id,
+            caller: connection,
+            said: Settling.said(in: state.history),
+            record: { event async throws(AgentRuntimeError) in try await self.emitReasoningEvent(event) },
+            answering: { relay, settle in
+                let loop = await self.reasoningLoop(turnID: open.id, settle: settle)
+                await self.recordActivity(.turn(.started, at: Date()))
+                do {
+                    try await loop.run(input, opening: .resumed(open), through: relay)
+                    await self.recordActivity(.turn(.completed, at: Date()))
+                } catch let loopError as ReasoningLoopError {
+                    await self.recordActivity(.turn(.completed, at: Date()))
+                    switch loopError {
+                    case .failureNotEmitted(let runtimeError), .failed(let runtimeError):
+                        throw runtimeError
+                    }
                 }
             }
-        }
+        )
+        let work = Task<Void, any Error> { try await turn.run() }
         // After the turn, its history is compacted if it's past the threshold: whoever watches has
         // the reply already, and the agent is idle once that's done, however the turn ended.
-        let afterTask = Task<Void, Never> { [workTask] in
-            _ = try? await workTask.value
+        let ended = Task<Void, any Error> {
+            let answered = await work.result
             await self.reasoningLoop().compactAfterTurn(compacting: { await self.setStatus(.busy(.compacting)) })
+            if self.current?.connection == connection.id { self.current = nil }
             self.setStatus(.idle)
+            try answered.get()
         }
-        // The turn runs in a task of its own; its caller's cancellation reaches it all the same, as
-        // it reaches any call the caller awaits.
-        do {
-            try await withTaskCancellationHandler {
-                try await workTask.value
-            } onCancel: {
-                workTask.cancel()
-            }
-        } catch {
-            await afterTask.value
-            throw error
+        let opened = CurrentTurn(
+            connection: connection.id, said: { said in try await turn.said(said) }, work: work, ended: ended)
+        current = opened
+        return opened
+    }
+
+    /// Returns once `turn` is over and the agent idle after it, throwing what the turn ended with. A
+    /// caller that stops waiting stops the turn: its cancellation reaches it, as it reaches any call
+    /// it awaits.
+    private func wait(for turn: CurrentTurn) async throws {
+        try await withTaskCancellationHandler {
+            try await turn.ended.value
+        } onCancel: {
+            turn.work.cancel()
         }
-        await afterTask.value
     }
 
     /// Runs a structured turn and returns the final typed value.
@@ -564,7 +631,9 @@ public distributed actor Agent: AsyncSequence {
     /// The turn runs under the node's authority, which decides for whoever the turn is for, and
     /// flows into its tool registry and its endpoint. Endpoint creation is scoped to the turn, so no provider resource can carry
     /// authority or configuration across turns.
-    private func reasoningLoop(turnID: TurnID = TurnID()) async -> ReasoningLoop<ContinuousClock> {
+    private func reasoningLoop(
+        turnID: TurnID = TurnID(), settle: @escaping @Sendable (_ heard: Int) async -> Settling = { _ in .answer }
+    ) async -> ReasoningLoop<ContinuousClock> {
         let turnAuthority = actorSystem.agentRuntime.authority(actorSystem)
         return ReasoningLoop<ContinuousClock>(
             agentID: state.agentID,
@@ -605,7 +674,8 @@ public distributed actor Agent: AsyncSequence {
             compactionOperation: actorSystem.agentRuntime.compactionOperation,
             assemblePrompt: actorSystem.agentRuntime.assemblePrompt,
             clock: ContinuousClock(),
-            maxToolRounds: actorSystem.agentRuntime.maxToolRounds
+            maxToolRounds: actorSystem.agentRuntime.maxToolRounds,
+            settle: settle
         )
     }
 

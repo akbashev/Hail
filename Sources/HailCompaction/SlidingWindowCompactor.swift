@@ -168,6 +168,7 @@ public struct SlidingWindowCompactor: ContextCompactor {
         case .called(let call, _): estimator.estimate(call.name + call.arguments.jsonString)
         case .resulted(let result, _): estimator.estimate(result.output.textRepresentation)
         case .noticed(let notice, _): estimator.estimate(notice.words)
+        case .said(let more): estimator.estimate(Self.text(of: more.content))
         }
     }
 

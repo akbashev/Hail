@@ -1,0 +1,110 @@
+public import AnyLanguageModel
+public import HailCore
+import DistributedCluster
+import Synchronization
+
+extension Agent {
+    /// Its response to `input`, as it's made, like Foundation Models' `streamResponse(to:)`: every
+    /// update of the turn, read in the reader's own task, and ``ResponseStream/collect()`` for the
+    /// reply. A reader that stops reading, or lets go of the stream, stops the turn.
+    public nonisolated func streamResponse<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+        to input: Input,
+        generating type: Output.Type = Output.self
+    ) -> ResponseStream<Output>
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        let one = AsyncStream<Input> { continuation in
+            continuation.yield(input)
+            continuation.finish()
+        }
+        return streamResponse(to: one, generating: type)
+    }
+
+    /// Its response to `inputs`, as they come and as it's made: a stream each way. Each input opens
+    /// a turn, or joins the one running for this stream, and every update of every turn comes back,
+    /// each with its turn. The stream ends once `inputs` has ended and all of it is answered; a
+    /// reader that stops reading, or lets go of the stream, stops the turn that's running.
+    public nonisolated func streamResponse<Inputs: AsyncSequence & Sendable, Output>(
+        to inputs: Inputs,
+        generating type: Output.Type = Output.self
+    ) -> ResponseStream<Output>
+    where
+        Inputs.Element: ConvertibleToGeneratedContent & Codable & Sendable,
+        Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
+    {
+        let agent = self
+        let latest = ResponseStream<Output>.Latest()
+        let updates = AsyncThrowingStream<AgentRunUpdate<Output>, any Error> { continuation in
+            let (ends, ended) = AsyncStream.makeStream(of: TurnID.self)
+            // The caller's inbox, on its node: what the agent sends arrives here, and goes on to
+            // whoever reads the stream.
+            let connection = AgentConnection<Output>(actorSystem: agent.actorSystem) { update in
+                continuation.yield(update)
+                switch update.event {
+                case .responseRecorded(let content, _): latest.set(Response(content: content, turn: update.turn))
+                case .runCompleted: ended.yield(update.turn)
+                case .runFailed(let error, _): continuation.finish(throwing: error)
+                default: break
+                }
+            }
+            // The stream's one task: it gives the agent each input, in order, then waits for the
+            // turns they went into to end. Stopped, it stops those turns.
+            let task = Task {
+                var sent: Set<TurnID> = []
+                do {
+                    for try await input in inputs {
+                        sent.insert(try await agent.receive(input, through: connection))
+                    }
+                    var over: Set<TurnID> = []
+                    var ending = ends.makeAsyncIterator()
+                    while !sent.isSubset(of: over), let turn = await ending.next() { over.insert(turn) }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+                if Task.isCancelled {
+                    // Told from a task of its own: this one's cancelled, and so would its calls be.
+                    let turns = sent
+                    await Task { for turn in turns { try? await agent.stop(turn) } }.value
+                }
+                // The inbox lives as long as the stream: the agent's turns send to it until then.
+                withExtendedLifetime(connection) {}
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+        return ResponseStream(updates: updates, latest: latest)
+    }
+
+    /// What a response comes to: the reply, and the turn that gave it.
+    public struct Response<Output: Sendable>: Sendable {
+        public let content: Output
+        public let turn: TurnID
+    }
+
+    /// A response, as it's made: everything its turns do, in order, each update with its turn.
+    public struct ResponseStream<Output>: AsyncSequence, Sendable
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        public typealias Element = AgentRunUpdate<Output>
+        public typealias AsyncIterator = AsyncThrowingStream<AgentRunUpdate<Output>, any Error>.Iterator
+
+        let updates: AsyncThrowingStream<AgentRunUpdate<Output>, any Error>
+        let latest: Latest
+
+        public func makeAsyncIterator() -> AsyncIterator { updates.makeAsyncIterator() }
+
+        /// The response, once the stream has ended: the last reply, and the turn that gave it.
+        public func collect() async throws -> Response<Output> {
+            for try await _ in updates {}
+            guard let response = latest.response else {
+                throw AgentRuntimeError.modelMisbehavior("The response ended without a reply")
+            }
+            return response
+        }
+
+        /// The last reply to arrive.
+        final class Latest: Sendable {
+            private let reply = Mutex<Response<Output>?>(nil)
+            var response: Response<Output>? { reply.withLock { $0 } }
+            func set(_ response: Response<Output>) { reply.withLock { $0 = response } }
+        }
+    }
+}

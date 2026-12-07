@@ -48,12 +48,15 @@ where Output: Codable & Sendable, Output: Generable, Output.PartiallyGenerated: 
     public nonisolated let connection: AgentConnection<Output>
     public nonisolated let updates: AsyncStream<AgentRunUpdate<Output>>
     private nonisolated let continuation: AsyncStream<AgentRunUpdate<Output>>.Continuation
+    private nonisolated let replies = TurnReplies<Output>()
 
     public init(actorSystem: ClusterSystem) {
         let (stream, continuation) = AsyncStream<AgentRunUpdate<Output>>.makeStream()
         self.updates = stream
         self.continuation = continuation
+        let replies = replies
         self.connection = AgentConnection(actorSystem: actorSystem) { [continuation] update in
+            replies.saw(update)
             continuation.yield(update)
         }
     }
@@ -68,13 +71,18 @@ extension AgentStream {
     /// yielded to ``updates``; structured partial snapshots appear as
     /// ``AgentRunEvent/modelOutputPartialUpdated(content:at:)`` events and the
     /// final response appears as a `AgentRunEvent.responseRecorded` event.
+    ///
+    /// It returns once the turn it went into has ended, throwing what it failed with; a caller that
+    /// stops waiting stops the turn.
     public func send<Input: ConvertibleToGeneratedContent & Codable & Sendable>(
         _ input: Input,
         to agent: Agent
     ) async throws {
-        try await agent.stream(
-            input,
-            through: connection
-        )
+        let turn = try await agent.receive(input, through: connection)
+        _ = try await withTaskCancellationHandler {
+            try await replies.reply(of: turn)
+        } onCancel: {
+            Task { try? await agent.stop(turn) }
+        }
     }
 }

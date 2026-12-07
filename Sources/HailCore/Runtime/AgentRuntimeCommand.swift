@@ -74,6 +74,9 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     case status(GeneratedContent, at: Date)
     /// A piece of the model's reasoning, apart from its reply.
     case reasoning(GeneratedContent, at: Date)
+    /// The model's output so far is discarded: more was said in the turn while it answered, and it's
+    /// asked again, to answer all of it. The partial and generated output before this were a draft.
+    case modelOutputDiscarded(at: Date)
     case responseRecorded(content: Output, at: Date)
     case runCompleted(at: Date)
     case runFailed(error: AgentRuntimeError, at: Date)

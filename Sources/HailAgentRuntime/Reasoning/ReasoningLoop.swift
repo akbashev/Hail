@@ -234,6 +234,18 @@ enum TurnEnd: Equatable {
 
 /// How a turn starts: with something just said to the agent, which opens it; or resuming the
 /// open turn a crash interrupted, which is already in the history.
+/// How a turn stands when its model has an answer: it answers, or more was said in it since the
+/// answer was asked for, as many times as `heardMore` says, and it's asked again.
+enum Settling: Codable, Sendable, Equatable {
+    case answer
+    case heardMore(Int)
+
+    /// How many times more was said in the open turn of `history`.
+    static func said(in history: AgentHistory) -> Int {
+        history.open?.steps.filter { if case .said = $0 { true } else { false } }.count ?? 0
+    }
+}
+
 enum TurnOpening: Sendable {
     case received(AgentHistory.Input)
     case resumed(AgentHistory.OpenTurn)
@@ -333,6 +345,10 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
     /// (and the provider bill) without bound; exceeding the ceiling fails
     /// the turn as model misbehavior instead of hanging it.
     let maxToolRounds: Int
+    /// Asked before the turn answers, with how many times more was said in it that the answer was
+    /// asked with: the agent settles the turn there, nothing more joining it, or says how many there
+    /// are now.
+    let settle: @Sendable (_ heard: Int) async -> Settling
 
     private let logger: Logger
     /// Swift clock used for monotonic elapsed-time measurements. Event dates
@@ -458,7 +474,8 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         compactionOperation: CompactionOperation? = nil,
         assemblePrompt: @escaping PromptAssembler = assembleStandardPrompt,
         clock: ClockType,
-        maxToolRounds: Int
+        maxToolRounds: Int,
+        settle: @escaping @Sendable (_ heard: Int) async -> Settling = { _ in .answer }
     ) {
         self.agentID = agentID
         self.turnID = turnID
@@ -477,6 +494,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         self.assemblePrompt = assemblePrompt
         self.clock = clock
         self.maxToolRounds = maxToolRounds
+        self.settle = settle
     }
 
     /// After a turn: compacts the history when the context the last request reported is past the
@@ -907,6 +925,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 session: &session,
                 endpoint: endpoint,
                 calls: TurnCalls(limit: maxToolRounds, count: opening.callsMade),
+                heard: Settling.said(in: turnContext.promptContext.history),
                 through: connection
             )
         }
@@ -952,6 +971,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         answersAskedAgainForTheirForm: Int = 0,
         thinking: ModelReasoningOverride? = nil,
         callsRanOut: Bool = false,
+        heard: Int,
         through connection: AgentConnection<Output>
     ) async throws(AgentRuntimeError) -> Output
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
@@ -967,7 +987,35 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
             through: connection
         ) {
         case .generated(let output):
-            return output
+            switch await settle(heard) {
+            case .answer:
+                return output
+            case .heardMore(let said):
+                // More was said while the model answered: asked again from the journal, which has
+                // it, the answer answers all of it. The tools it called have answered, and aren't
+                // run again. Whoever streams the turn is told the output they saw is discarded.
+                await broadcast(.modelOutputDiscarded(at: Date()), to: connection)
+                let rebuilt = try await rebuildContext(turnSnapshot)
+                let schemas = callsRanOut ? [] : session.schemas()
+                return try await runTurn(
+                    input: TurnRequest(
+                        value: input.value, request: rebuilt.preparedRequest.receiving(arrivals).offering(schemas)),
+                    arrivals: arrivals,
+                    schemas: schemas,
+                    modelTools: callsRanOut ? [] : session.allTools(),
+                    turnSnapshot: turnSnapshot,
+                    session: &session,
+                    endpoint: endpoint,
+                    calls: calls,
+                    contextRecoveryAttempts: contextRecoveryAttempts,
+                    noticesGiven: noticesGiven,
+                    answersAskedAgainForTheirForm: answersAskedAgainForTheirForm,
+                    thinking: thinking,
+                    callsRanOut: callsRanOut,
+                    heard: said,
+                    through: connection
+                )
+            }
         case .ranOut(let calls):
             // Told so, journaled, and asked again from the journal, without thinking: the tools
             // it called have answered, and aren't run again. A few times, then it's said why.
@@ -992,6 +1040,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 answersAskedAgainForTheirForm: answersAskedAgainForTheirForm,
                 thinking: .disabled,
                 callsRanOut: callsRanOut,
+                heard: heard,
                 through: connection
             )
         case .outOfShape(let calls, let written):
@@ -1018,6 +1067,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 answersAskedAgainForTheirForm: answersAskedAgainForTheirForm + 1,
                 thinking: thinking,
                 callsRanOut: callsRanOut,
+                heard: heard,
                 through: connection
             )
         case .outOfCalls(let calls):
@@ -1041,6 +1091,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 answersAskedAgainForTheirForm: answersAskedAgainForTheirForm,
                 thinking: thinking,
                 callsRanOut: true,
+                heard: heard,
                 through: connection
             )
         case .overflowed(let calls):
@@ -1076,6 +1127,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 answersAskedAgainForTheirForm: answersAskedAgainForTheirForm,
                 thinking: thinking,
                 callsRanOut: callsRanOut,
+                heard: heard,
                 through: connection
             )
         }

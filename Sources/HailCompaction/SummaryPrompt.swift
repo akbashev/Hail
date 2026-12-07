@@ -95,6 +95,8 @@ enum SummaryPrompt {
             return "\(result.name) result: \(bounded)"
         case .noticed(let notice, _):
             return "runtime: \(notice.words)"
+        case .said(let more):
+            return render(more)
         }
     }
 

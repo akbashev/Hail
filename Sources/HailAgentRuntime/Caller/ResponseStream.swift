@@ -21,8 +21,9 @@ extension Agent {
 
     /// Its response to `inputs`, as they come and as it's made: a stream each way. Each input opens
     /// a turn, or joins the one running for this stream, and every update of every turn comes back,
-    /// each with its turn. The stream ends once `inputs` has ended and all of it is answered; a
-    /// reader that stops reading, or lets go of the stream, stops the turn that's running.
+    /// each with its turn. The stream ends once `inputs` has ended, all of it is answered and the
+    /// agent is idle again; a reader that stops reading, or lets go of the stream, stops the turn
+    /// that's running.
     public nonisolated func streamResponse<Inputs: AsyncSequence & Sendable, Output>(
         to inputs: Inputs,
         generating type: Output.Type = Output.self
@@ -34,29 +35,37 @@ extension Agent {
         let agent = self
         let latest = ResponseStream<Output>.Latest()
         let updates = AsyncThrowingStream<AgentRunUpdate<Output>, any Error> { continuation in
-            let (ends, ended) = AsyncStream.makeStream(of: TurnID.self)
+            let (idles, idle) = AsyncStream.makeStream(of: TurnID.self)
             // The caller's inbox, on its node: what the agent sends arrives here, and goes on to
             // whoever reads the stream.
             let connection = AgentConnection<Output>(actorSystem: agent.actorSystem) { update in
                 continuation.yield(update)
                 switch update.event {
                 case .responseRecorded(let content, _): latest.set(Response(content: content, turn: update.turn))
-                case .runCompleted: ended.yield(update.turn)
+                case .idle: idle.yield(update.turn)
                 case .runFailed(let error, _): continuation.finish(throwing: error)
                 default: break
                 }
             }
-            // The stream's one task: it gives the agent each input, in order, then waits for the
-            // turns they went into to end. Stopped, it stops those turns.
+            // The stream's one task: it gives the agent each input, in order, then waits until the
+            // agent is idle after the turns they went into. An input for a turn that's ending is
+            // held here until the agent is idle after it, and given again. Stopped, it stops the
+            // turns.
             let task = Task {
                 var sent: Set<TurnID> = []
+                var over: Set<TurnID> = []
+                var idling = idles.makeAsyncIterator()
                 do {
                     for try await input in inputs {
-                        sent.insert(try await agent.receive(input, through: connection))
+                        var receipt = try await agent.receive(input, through: connection)
+                        while case .later(let ending) = receipt {
+                            while !over.contains(ending), let turn = await idling.next() { over.insert(turn) }
+                            try Task.checkCancellation()
+                            receipt = try await agent.receive(input, through: connection)
+                        }
+                        if case .taken(let turn) = receipt { sent.insert(turn) }
                     }
-                    var over: Set<TurnID> = []
-                    var ending = ends.makeAsyncIterator()
-                    while !sent.isSubset(of: over), let turn = await ending.next() { over.insert(turn) }
+                    while !sent.isSubset(of: over), let turn = await idling.next() { over.insert(turn) }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)

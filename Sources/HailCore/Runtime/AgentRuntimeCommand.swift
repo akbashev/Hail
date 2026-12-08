@@ -79,5 +79,8 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     case modelOutputDiscarded(at: Date)
     case responseRecorded(content: Output, at: Date)
     case runCompleted(at: Date)
+    /// The agent is idle again after the turn, however it ended: the reply recorded, and its history
+    /// compacted if it needed to be. What's given from now on opens the next turn.
+    case idle(at: Date)
     case runFailed(error: AgentRuntimeError, at: Date)
 }

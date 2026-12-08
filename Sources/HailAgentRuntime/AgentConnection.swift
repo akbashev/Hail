@@ -72,13 +72,15 @@ extension AgentStream {
     /// ``AgentRunEvent/modelOutputPartialUpdated(content:at:)`` events and the
     /// final response appears as a `AgentRunEvent.responseRecorded` event.
     ///
-    /// It returns once the turn it went into has ended, throwing what it failed with; a caller that
-    /// stops waiting stops the turn.
+    /// It returns once the agent is idle after the turn it went into, throwing what the turn failed
+    /// with; a caller that stops waiting stops the turn.
     public func send<Input: ConvertibleToGeneratedContent & Codable & Sendable>(
         _ input: Input,
         to agent: Agent
     ) async throws {
-        let turn = try await agent.receive(input, through: connection)
+        guard case .taken(let turn) = try await agent.receive(input, through: connection) else {
+            throw AgentRuntimeError.busy(.responding)
+        }
         _ = try await withTaskCancellationHandler {
             try await replies.reply(of: turn)
         } onCancel: {

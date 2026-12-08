@@ -83,9 +83,6 @@ public distributed actor Agent: AsyncSequence {
     private var currentStatus = AgentStatus.idle
     /// The turn it's answering, while it is.
     private var current: CurrentTurn?
-    /// The turn to follow a connection's own, once that's over: what was said through it after its
-    /// turn settled on an answer. By the connection's ID.
-    private var following: [ClusterSystem.ActorID: Following] = [:]
     /// The agent's session, between turns: its scopes, as the last turn left them, for the next
     /// to continue in. A turn holds it while it runs.
     private var session: AgentSession?
@@ -312,62 +309,35 @@ public distributed actor Agent: AsyncSequence {
     /// has it, with the turn it's in: everything the turn does arrives on `connection`, its end
     /// among it. Given through another connection while the agent answers, it's refused, as the
     /// agent's busy. Callers use ``streamResponse(to:generating:)`` or ``respond(to:)``.
+    ///
+    /// The agent keeps nothing waiting. Given through the connection of a turn that has its answer
+    /// and is ending, it isn't taken: it's for the next turn, and is given again once the agent says
+    /// it's idle after this one.
     distributed func receive<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
         _ input: Input,
         through connection: AgentConnection<Output>
-    ) async throws -> TurnID
+    ) async throws -> Receipt
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
         let said = AgentHistory.Input(content: input.generatedContent, at: Date())
-        while let turn = current, turn.connection == connection.id {
+        if let turn = current, turn.connection == connection.id {
             switch try await turn.said(said) {
-            case .joined:
-                return turn.turn
-            case .settled:
-                // Its turn has its answer, and is ending. This is for the next: the one to follow
-                // it, which it opens; or, when one follows already, that one, once it's open.
-                guard following[connection.id] != nil else {
-                    return follow(turn, with: input, said: said, through: connection)
-                }
-                _ = await turn.task.result
+            case .joined: return .taken(in: turn.turn)
+            case .settled: return .later(after: turn.turn)
             }
         }
-        return try await begin(input, opening: .received(said), turn: TurnID(), through: connection).turn
+        return .taken(in: try await begin(input, opening: .received(said), turn: TurnID(), through: connection).turn)
     }
 
-    /// Stops `turn`: the one it's answering, or one waiting to open. It ends cancelled.
+    /// Stops `turn`, if it's the one it's answering: it ends cancelled.
     distributed func stop(_ turn: TurnID) async {
-        if let current, current.turn == turn {
-            await current.stop()
-        } else if let (connection, next) = following.first(where: { $0.value.turn == turn }) {
-            following[connection] = nil
-            await next.cancelled()
-        }
+        if let current, current.turn == turn { await current.stop() }
     }
 
-    /// The turn to follow `turn`, which has its answer: its ID now, and opened with `input` once
-    /// `turn` is over, by the task that ends it. Whoever gave it isn't kept waiting for that.
-    private func follow<Input: Codable & Sendable, Output>(
-        _ turn: CurrentTurn,
-        with input: Input,
-        said: AgentHistory.Input,
-        through connection: AgentConnection<Output>
-    ) -> TurnID
-    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        let next = TurnID()
-        let failed: @Sendable (AgentRuntimeError) async -> Void = { error in
-            try? await connection.broadcast(AgentRunUpdate(turn: next, event: .runFailed(error: error, at: Date())))
-        }
-        following[connection.id] = Following(
-            turn: next,
-            open: {
-                do {
-                    _ = try await self.begin(input, opening: .received(said), turn: next, through: connection)
-                } catch {
-                    await failed((error as? AgentRuntimeError) ?? .infrastructureFailure("\(error)"))
-                }
-            },
-            cancelled: { await failed(.cancelled) })
-        return next
+    /// What became of something given to the agent: it's in a turn; or it's for the next one, to be
+    /// given again once the agent is idle after the turn that's ending.
+    enum Receipt: Codable, Sendable, Equatable {
+        case taken(in: TurnID)
+        case later(after: TurnID)
     }
 
     /// The turn it's answering: which turn, the connection it answers through, how to give it more
@@ -381,19 +351,11 @@ public distributed actor Agent: AsyncSequence {
         let task: Task<Void, any Error>
     }
 
-    /// A turn to follow a connection's own: its ID, how it opens, and how it ends if it's stopped
-    /// before it does.
-    private struct Following {
-        let turn: TurnID
-        let open: @Sendable () async -> Void
-        let cancelled: @Sendable () async -> Void
-    }
-
     /// Opens a turn, when it's idle: asked while it's doing something, it says it's busy. The turn
     /// is in the history before it's answered, so what's said through its connection meanwhile
     /// joins it; a turn left open is one a crash interrupted. One task answers it, then compacts the
-    /// history if the turn left it past the threshold, leaves the agent idle, and opens the turn
-    /// that follows it, if one does.
+    /// history if the turn left it past the threshold, leaves the agent idle, and tells its caller
+    /// so.
     private func begin<Input: Codable & Sendable, Output>(
         _ input: Input,
         opening: TurnOpening,
@@ -455,7 +417,7 @@ public distributed actor Agent: AsyncSequence {
             await self.reasoningLoop().compactAfterTurn(compacting: { await self.setStatus(.busy(.compacting)) })
             if self.current?.turn == open.id { self.current = nil }
             self.setStatus(.idle)
-            if let next = self.following.removeValue(forKey: connection.id) { await next.open() }
+            try? await connection.broadcast(AgentRunUpdate(turn: open.id, event: .idle(at: Date())))
             try answered.get()
         }
         let opened = CurrentTurn(
@@ -475,7 +437,9 @@ public distributed actor Agent: AsyncSequence {
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
         let replies = TurnReplies<Output>()
         let connection = AgentConnection<Output>(actorSystem: actorSystem) { update in replies.saw(update) }
-        let turn = try await receive(input, through: connection)
+        guard case .taken(let turn) = try await receive(input, through: connection) else {
+            throw AgentRuntimeError.busy(.responding)
+        }
         return try await withTaskCancellationHandler {
             try await replies.reply(of: turn)
         } onCancel: {

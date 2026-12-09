@@ -316,7 +316,8 @@ public distributed actor Agent: AsyncSequence {
     ///
     /// `id` is what its caller calls the input. Given again under an id the history has, it's the
     /// same input, and isn't answered twice: while its turn still runs, the agent is busy with it,
-    /// for whoever opened it; once it replied, its reply is sent again, and that the agent is idle.
+    /// for whoever opened it; once it replied, its reply is sent again, with all the turn was given,
+    /// and that the agent is idle.
     /// One that failed, or was cut off, is answered anew. A turn answers whoever opened it, and no
     /// one takes it over.
     distributed func receive<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
@@ -332,11 +333,15 @@ public distributed actor Agent: AsyncSequence {
         case .closed(let closed)?:
             if case .replied(let reply) = closed.outcome {
                 let content = try Output(reply.content)
-                try await connection.broadcast([
-                    AgentRunUpdate(turn: closed.id, event: .responseRecorded(content: content, at: reply.at)),
-                    AgentRunUpdate(turn: closed.id, event: .runCompleted(at: reply.at)),
-                    AgentRunUpdate(turn: closed.id, event: .idle(at: Date())),
-                ])
+                // With everything the turn was given, so its caller knows what the reply answers.
+                let given =
+                    [closed.input] + closed.steps.compactMap { if case .said(let more) = $0 { more } else { nil } }
+                try await connection.broadcast(
+                    given.map { AgentRunUpdate(turn: closed.id, event: .received($0, at: $0.at)) } + [
+                        AgentRunUpdate(turn: closed.id, event: .responseRecorded(content: content, at: reply.at)),
+                        AgentRunUpdate(turn: closed.id, event: .runCompleted(at: reply.at)),
+                        AgentRunUpdate(turn: closed.id, event: .idle(at: Date())),
+                    ])
                 return .taken(in: closed.id)
             }
         case nil:

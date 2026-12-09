@@ -128,7 +128,14 @@ struct AgentTurnTests {
         try await withAgent(model: model) { agent, _ in
             let id = InputID(rawValue: "message-1")
             let first: String = try await agent.respond(to: "Hi", id: id)
-            let again = try await agent.streamResponse(to: "Hi", id: id, generating: String.self).collect()
+            let stream = agent.streamResponse(to: "Hi", id: id, generating: String.self)
+            // Given again, the reply comes with what it answers.
+            var answers: [InputID?] = []
+            for try await update in stream {
+                if case .received(let input, _) = update.event { answers.append(input.id) }
+            }
+            #expect(answers == [id])
+            let again = try await stream.collect()
             #expect(first == "Answered: Hi")
             #expect(again.content == first)
             // One turn, asked of the model once, kept under what its caller calls it.

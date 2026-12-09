@@ -7,8 +7,12 @@ extension Agent {
     /// Its response to `input`, as it's made, like Foundation Models' `streamResponse(to:)`: every
     /// update of the turn, read in the reader's own task, and ``ResponseStream/collect()`` for the
     /// reply. A reader that stops reading, or lets go of the stream, stops the turn.
+    ///
+    /// Asked again with the same `id`, it isn't answered twice: while its turn still runs the agent
+    /// is busy with it, and once it replied, its reply is given again.
     public nonisolated func streamResponse<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
         to input: Input,
+        id: InputID = InputID(),
         generating type: Output.Type = Output.self
     ) -> ResponseStream<Output>
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
@@ -16,7 +20,21 @@ extension Agent {
             continuation.yield(input)
             continuation.finish()
         }
-        return streamResponse(to: one, generating: type)
+        return stream(to: one, generating: type) { _ in id }
+    }
+
+    /// Its response to `inputs`, each under its own id: one given again, as when whoever feeds the
+    /// stream starts over, isn't answered twice.
+    public nonisolated func streamResponse<Inputs: AsyncSequence & Sendable, Output>(
+        to inputs: Inputs,
+        generating type: Output.Type = Output.self
+    ) -> ResponseStream<Output>
+    where
+        Inputs.Element: ConvertibleToGeneratedContent & Codable & Sendable & Identifiable,
+        Inputs.Element.ID == InputID,
+        Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
+    {
+        stream(to: inputs, generating: type) { $0.id }
     }
 
     /// Its response to `inputs`, as they come and as it's made: a stream each way. Each input opens
@@ -27,6 +45,19 @@ extension Agent {
     public nonisolated func streamResponse<Inputs: AsyncSequence & Sendable, Output>(
         to inputs: Inputs,
         generating type: Output.Type = Output.self
+    ) -> ResponseStream<Output>
+    where
+        Inputs.Element: ConvertibleToGeneratedContent & Codable & Sendable,
+        Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
+    {
+        stream(to: inputs, generating: type) { _ in InputID() }
+    }
+
+    /// The stream behind every form: each input given to the agent under the id `id` says it has.
+    private nonisolated func stream<Inputs: AsyncSequence & Sendable, Output>(
+        to inputs: Inputs,
+        generating type: Output.Type,
+        id: @escaping @Sendable (Inputs.Element) -> InputID
     ) -> ResponseStream<Output>
     where
         Inputs.Element: ConvertibleToGeneratedContent & Codable & Sendable,
@@ -57,11 +88,12 @@ extension Agent {
                 var idling = idles.makeAsyncIterator()
                 do {
                     for try await input in inputs {
-                        var receipt = try await agent.receive(input, through: connection)
+                        let id = id(input)
+                        var receipt = try await agent.receive(input, id: id, through: connection)
                         while case .later(let ending) = receipt {
                             while !over.contains(ending), let turn = await idling.next() { over.insert(turn) }
                             try Task.checkCancellation()
-                            receipt = try await agent.receive(input, through: connection)
+                            receipt = try await agent.receive(input, id: id, through: connection)
                         }
                         if case .taken(let turn) = receipt { sent.insert(turn) }
                     }

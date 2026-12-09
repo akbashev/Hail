@@ -170,10 +170,14 @@ extension AgentHistory {
 
     /// What was said to the agent: what a turn answers.
     public struct Input: Codable, Sendable, Equatable {
+        /// What whoever gave it calls it, when they named it: given again under the same id, it's
+        /// the same input, and isn't answered twice.
+        public let id: InputID?
         public let content: GeneratedContent
         public let at: Date
 
-        public init(content: GeneratedContent, at: Date) {
+        public init(id: InputID? = nil, content: GeneratedContent, at: Date) {
+            self.id = id
             self.content = content
             self.at = at
         }
@@ -251,6 +255,22 @@ extension AgentHistory {
                 "From the runtime: this turn has made all \(limit) of its tool calls, so no more can be made in it. Answer now: say what you did and what's left to do, so you can go on when asked."
             }
         }
+    }
+
+    /// Where an input the history has is: in the turn being worked on, or in one that's closed.
+    public enum Place: Sendable, Equatable {
+        case open(OpenTurn)
+        case closed(ClosedTurn)
+    }
+
+    /// The turn `input` is in, as what opened it or as more said in it, if the history still has
+    /// it word for word: a turn folded into a summary no longer does.
+    public func place(of input: InputID) -> Place? {
+        func has(_ first: Input, _ steps: [Step]) -> Bool {
+            first.id == input || steps.contains { if case .said(let more) = $0 { more.id == input } else { false } }
+        }
+        if let open, has(open.input, open.steps) { return .open(open) }
+        return closed.last { has($0.input, $0.steps) }.map(Place.closed)
     }
 
     /// How a closed turn ended.

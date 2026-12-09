@@ -122,6 +122,70 @@ struct AgentTurnTests {
         }
     }
 
+    @Test("asked again under the same id, it isn't answered twice: the reply it gave is given again")
+    func theSameInputIsAnsweredOnce() async throws {
+        let model = Listens()
+        try await withAgent(model: model) { agent, _ in
+            let id = InputID(rawValue: "message-1")
+            let first: String = try await agent.respond(to: "Hi", id: id)
+            let again = try await agent.streamResponse(to: "Hi", id: id, generating: String.self).collect()
+            #expect(first == "Answered: Hi")
+            #expect(again.content == first)
+            // One turn, asked of the model once, kept under what its caller calls it.
+            #expect(model.asked.count == 1)
+            let history = try await agent.history()
+            #expect(history.closed.map(\.id) == [again.turn])
+            #expect(history.closed.first?.input.id == id)
+        }
+    }
+
+    @Test("given again while its turn runs, it's busy with it; once it's over, the reply is given again")
+    func aRunningInputIsntTakenOver() async throws {
+        let model = Listens()
+        try await withAgent(model: model) { agent, system in
+            let id = InputID(rawValue: "message-1")
+            model.holdNext()
+            let received = Received()
+            let opener = AgentConnection<String>(actorSystem: system) { received.add($0) }
+            let turn = try Self.turn(of: try await agent.receive("Find me a flight", id: id, through: opener))
+            try await model.until { $0 == 1 }
+
+            // Someone else with the same id doesn't take the turn over.
+            await #expect(throws: AgentRuntimeError.busy(.responding)) {
+                _ = try await agent.streamResponse(to: "Find me a flight", id: id, generating: String.self).collect()
+            }
+            model.letGo()
+            try await Self.until(within: .seconds(5)) { try await !agent.isWorking }
+            // Whoever opened it got its reply.
+            #expect(received.updates.contains { if case .responseRecorded = $0.event { true } else { false } })
+
+            let again = try await agent.streamResponse(to: "Find me a flight", id: id, generating: String.self).collect()
+            #expect(again.content == "Answered: Find me a flight")
+            #expect(again.turn == turn)
+            #expect(model.asked.count == 1)
+        }
+    }
+
+    @Test("given again after its turn was stopped, it's answered anew")
+    func aStoppedInputIsAnsweredAgain() async throws {
+        let model = Listens()
+        try await withAgent(model: model) { agent, system in
+            let id = InputID(rawValue: "message-1")
+            model.holdNext()
+            let gone = AgentConnection<String>(actorSystem: system) { _ in }
+            let stopped = try Self.turn(of: try await agent.receive("Find me a flight", id: id, through: gone))
+            try await model.until { $0 == 1 }
+            try await agent.stop(stopped)
+            try await Self.until(within: .seconds(5)) { try await !agent.isWorking }
+            model.letGo()
+
+            let response = try await agent.streamResponse(to: "Find me a flight", id: id, generating: String.self).collect()
+            #expect(response.turn != stopped)
+            #expect(response.content.hasSuffix("Find me a flight"))
+            #expect(try await agent.history().closed.count == 2)
+        }
+    }
+
     @Test("a caller on another node joins a turn the same way")
     func acrossNodes() async throws {
         let model = Listens()
@@ -141,6 +205,25 @@ struct AgentTurnTests {
         }
     }
 
+    @Test("a caller that can't be sent to ends its turn; given again under its id, it's answered anew")
+    func aCallerThatCantBeSentToEndsItsTurn() async throws {
+        struct Gone: Error {}
+        let model = Listens()
+        try await withAgent(model: model) { agent, system in
+            let id = InputID(rawValue: "message-1")
+            let gone = AgentConnection<String>(actorSystem: system) { _ in throw Gone() }
+            let lost = try Self.turn(of: try await agent.receive("Find me a flight", id: id, through: gone))
+            try await Self.until(within: .seconds(5)) { try await !agent.isWorking }
+            let history = try await agent.history()
+            #expect(history.closed.map(\.id) == [lost])
+            if case .replied? = history.closed.first?.outcome { Issue.record("a turn nobody could be told of replied") }
+
+            let again = try await agent.streamResponse(to: "Find me a flight", id: id, generating: String.self).collect()
+            #expect(again.turn != lost)
+            #expect(again.content.hasSuffix("Find me a flight"))
+        }
+    }
+
     @Test("a slow caller doesn't slow the turn: it gets what waited, at once, and the newest partial")
     func aSlowCallerDoesntSlowTheTurn() async throws {
         let model = Writes(partials: 30)
@@ -150,7 +233,7 @@ struct AgentTurnTests {
                 try await Task.sleep(for: .milliseconds(100))
                 received.add(update)
             }
-            _ = try await agent.receive("Write it out", through: slow)
+            _ = try await agent.receive("Write it out", id: InputID(), through: slow)
             try await Self.until(within: .seconds(10)) {
                 received.updates.contains { if case .runCompleted = $0.event { true } else { false } }
             }
@@ -182,6 +265,12 @@ struct AgentTurnTests {
         let waiting = outbox.take()
         #expect(waiting.map { if case .modelOutputPartialUpdated(let text, _) = $0.event { text } else { "status" } } == ["ab", "status", "abcd"])
         #expect(outbox.take().isEmpty)
+    }
+
+    /// The turn a receipt says its input is in.
+    static func turn(of receipt: Agent.Receipt) throws -> TurnID {
+        guard case .taken(let turn) = receipt else { throw AgentRuntimeError.busy(.responding) }
+        return turn
     }
 
     /// Everything a stream gives, until it ends.

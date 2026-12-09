@@ -83,14 +83,15 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
 
     /// Answers the turn: its loop, and the sending of what it does to its caller, side by side. It
     /// returns once the loop is over and all it did has reached the caller, throwing what the turn
-    /// ended with.
+    /// ended with. A caller that can't be sent to ends it: the sending fails, which cancels the
+    /// loop, and the turn throws what the sending failed with.
     distributed func run() async throws {
         // The loop sends here, on this node: each update a local call that hands it to the outbox.
         let relay = AgentConnection<Output>(actorSystem: actorSystem) { update in
             await self.deliver(update)
         }
         let (answering, waits, wake, stops) = (answering, waits, wake, stops)
-        let answered = await withTaskGroup(of: Ending.self) { work -> Result<Void, any Error> in
+        let answered = try await withThrowingTaskGroup(of: Ending.self) { work -> Result<Void, any Error> in
             work.addTask {
                 // The loop, until it's over or the turn is stopped, which cancels it.
                 let answered = await withTaskGroup(of: Ending.self) { loop -> Result<Void, any Error> in
@@ -118,12 +119,12 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
                 return .answered(answered)
             }
             work.addTask {
-                for await _ in waits { await self.sendWaiting() }
-                await self.sendWaiting()
+                for await _ in waits { try await self.sendWaiting() }
+                try await self.sendWaiting()
                 return .sent
             }
             var result = Result<Void, any Error>.failure(CancellationError())
-            for await ending in work {
+            for try await ending in work {
                 if case .answered(let answered) = ending { result = answered }
             }
             return result
@@ -174,13 +175,13 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
         wake.yield()
     }
 
-    /// Sends what's waiting to the caller, all at once, until nothing is. A caller that stopped
-    /// listening misses what it isn't sent; the turn goes on.
-    distributed func sendWaiting() async {
+    /// Sends what's waiting to the caller, all at once, until nothing is, throwing when the caller
+    /// can't be sent to.
+    distributed func sendWaiting() async throws {
         while true {
             let waiting = outbox.take()
             guard !waiting.isEmpty else { return }
-            try? await caller.broadcast(waiting)
+            try await caller.broadcast(waiting)
         }
     }
 }

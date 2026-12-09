@@ -313,12 +313,36 @@ public distributed actor Agent: AsyncSequence {
     /// The agent keeps nothing waiting. Given through the connection of a turn that has its answer
     /// and is ending, it isn't taken: it's for the next turn, and is given again once the agent says
     /// it's idle after this one.
+    ///
+    /// `id` is what its caller calls the input. Given again under an id the history has, it's the
+    /// same input, and isn't answered twice: while its turn still runs, the agent is busy with it,
+    /// for whoever opened it; once it replied, its reply is sent again, and that the agent is idle.
+    /// One that failed, or was cut off, is answered anew. A turn answers whoever opened it, and no
+    /// one takes it over.
     distributed func receive<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
         _ input: Input,
+        id: InputID,
         through connection: AgentConnection<Output>
     ) async throws -> Receipt
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        let said = AgentHistory.Input(content: input.generatedContent, at: Date())
+        switch state.history.place(of: id) {
+        case .open?:
+            // Its turn is running, for whoever opened it: asked again once it's over, it has its reply.
+            throw AgentRuntimeError.busy(.responding)
+        case .closed(let closed)?:
+            if case .replied(let reply) = closed.outcome {
+                let content = try Output(reply.content)
+                try await connection.broadcast([
+                    AgentRunUpdate(turn: closed.id, event: .responseRecorded(content: content, at: reply.at)),
+                    AgentRunUpdate(turn: closed.id, event: .runCompleted(at: reply.at)),
+                    AgentRunUpdate(turn: closed.id, event: .idle(at: Date())),
+                ])
+                return .taken(in: closed.id)
+            }
+        case nil:
+            break
+        }
+        let said = AgentHistory.Input(id: id, content: input.generatedContent, at: Date())
         if let turn = current, turn.connection == connection.id {
             switch try await turn.said(said) {
             case .joined: return .taken(in: turn.turn)
@@ -329,8 +353,8 @@ public distributed actor Agent: AsyncSequence {
     }
 
     /// Stops `turn`, if it's the one it's answering: it ends cancelled.
-    distributed func stop(_ turn: TurnID) async {
-        if let current, current.turn == turn { await current.stop() }
+    distributed func stop(_ turn: TurnID) async throws {
+        if let current, current.turn == turn { try await current.stop() }
     }
 
     /// What became of something given to the agent: it's in a turn; or it's for the next one, to be
@@ -347,7 +371,7 @@ public distributed actor Agent: AsyncSequence {
         let turn: TurnID
         let connection: ClusterSystem.ActorID
         let said: @Sendable (AgentHistory.Input) async throws -> Joining
-        let stop: @Sendable () async -> Void
+        let stop: @Sendable () async throws -> Void
         let task: Task<Void, any Error>
     }
 
@@ -417,12 +441,12 @@ public distributed actor Agent: AsyncSequence {
             await self.reasoningLoop().compactAfterTurn(compacting: { await self.setStatus(.busy(.compacting)) })
             if self.current?.turn == open.id { self.current = nil }
             self.setStatus(.idle)
-            try? await connection.broadcast(AgentRunUpdate(turn: open.id, event: .idle(at: Date())))
+            try await connection.broadcast(AgentRunUpdate(turn: open.id, event: .idle(at: Date())))
             try answered.get()
         }
         let opened = CurrentTurn(
             turn: open.id, connection: connection.id, said: { said in try await turn.said(said) },
-            stop: { try? await turn.stop() }, task: task)
+            stop: { try await turn.stop() }, task: task)
         current = opened
         return opened
     }
@@ -431,19 +455,22 @@ public distributed actor Agent: AsyncSequence {
     /// here, on its node, and only the reply goes back to whoever asked. A caller that stops waiting
     /// stops the turn. Callers that want what the turn does on the way use
     /// ``streamResponse(to:generating:)``.
+    ///
+    /// Asked again with the same `id`, it isn't answered twice: the reply it gave is given again.
     public distributed func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
-        to input: Input
+        to input: Input,
+        id: InputID = InputID()
     ) async throws -> Output
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
         let replies = TurnReplies<Output>()
         let connection = AgentConnection<Output>(actorSystem: actorSystem) { update in replies.saw(update) }
-        guard case .taken(let turn) = try await receive(input, through: connection) else {
+        guard case .taken(let turn) = try await receive(input, id: id, through: connection) else {
             throw AgentRuntimeError.busy(.responding)
         }
         return try await withTaskCancellationHandler {
             try await replies.reply(of: turn)
         } onCancel: {
-            Task { await self.stop(turn) }
+            _ = Task { try await self.stop(turn) }
         }
     }
 

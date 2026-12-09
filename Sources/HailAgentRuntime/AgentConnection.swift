@@ -78,7 +78,7 @@ extension AgentStream {
         _ input: Input,
         to agent: Agent
     ) async throws {
-        guard case .taken(let turn) = try await agent.receive(input, through: connection) else {
+        guard case .taken(let turn) = try await agent.receive(input, id: InputID(), through: connection) else {
             throw AgentRuntimeError.busy(.responding)
         }
         _ = try await withTaskCancellationHandler {

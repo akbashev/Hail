@@ -1,5 +1,5 @@
 {
-  "originHash" : "076323a854fed739e719c8244779b8bf182180c7c283e16f449a9b94d40bd948",
+  "originHash" : "772d5c0a6792678b862bb64858c433c39d71c2901506528f5dfb75ce1183a0c3",
   "pins" : [
     {
       "identity" : "anylanguagemodel",
@@ -33,7 +33,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/akbashev/cluster-virtual-actors.git",
       "state" : {
-        "branch" : "turgai-integration",
+        "branch" : "stable-references",
         "revision" : "c2e128f57b2d6ada40856e2a0eb6bfef102c80f1"
       }
     },

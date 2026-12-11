@@ -3,7 +3,9 @@ package import Distributed
 package import DistributedCluster
 package import HailCore
 import HailModelRuntime
+import Logging
 import ScopedEffect
+import Synchronization
 public import VirtualActors
 
 extension NodeTag {
@@ -52,12 +54,17 @@ package struct ModelRunnerTarget: Codable, Sendable, Equatable {
 /// Foundation Models, a llama.cpp model on one with local models, any other on any node.
 ///
 /// A runner holds nothing of the agent's: each request brings its history, the descriptions of the
-/// tools it offers, and the connection back to the turn, which runs the tools. Its model is made
-/// from the node's configuration, so keys stay on the nodes that have them. It runs a model and
-/// takes no action, so its authority grants nothing.
+/// tools it offers, and the connection back to the turn, which runs the tools. Every call to it
+/// returns at once, a model's reply taking far longer than a call to another node may: what the
+/// model does goes back through the connection, one short call each, and the turn sends each tool
+/// call's answer back the same way. Its model is made from the node's configuration, so keys stay on
+/// the nodes that have them. It runs a model and takes no action, so its authority grants nothing.
+/// It stays active while it runs a request.
 @VirtualActor
 package distributed actor ModelRunner {
     package typealias ActorSystem = ClusterSystem
+
+    private let runs = ModelRuns()
 
     package distributed func endpoint(for target: ModelRunnerTarget) async throws -> ModelRunnerEndpoint {
         try await RunningModel.endpoint(for: target, on: actorSystem)
@@ -69,18 +76,35 @@ package distributed actor ModelRunner {
         try await RunningModel.countTokens(entries, tools: tools, for: target, on: actorSystem)
     }
 
-    package distributed func run<Output>(
+    package distributed func start<Output>(
         _ request: ModelRunnerRequest, for target: ModelRunnerTarget, through connection: ModelConnection<Output>
-    ) async throws
+    )
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
-        await RunningModel.run(request, for: target, through: connection, on: actorSystem)
+        runs.start(request, for: target, through: connection, on: actorSystem)
     }
+
+    package distributed func answer<Output>(
+        _ answer: ToolAnswer.Crossing, toCall call: String, through connection: ModelConnection<Output>
+    )
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        runs.answer(answer, toCall: call, through: connection.id)
+    }
+
+    package distributed func cancel<Output>(_ connection: ModelConnection<Output>)
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        runs.cancel(connection.id)
+    }
+
+    /// Active while it runs a request.
+    package func shouldDeactivate() async -> Bool { runs.isIdle }
 }
 
 /// ``ModelRunner`` on a node with Apple's Foundation Models.
 @VirtualActor
 package distributed actor FoundationModelRunner {
     package typealias ActorSystem = ClusterSystem
+
+    private let runs = ModelRuns()
 
     package static var placement: Placement { .require([.foundationModels]) }
 
@@ -94,18 +118,35 @@ package distributed actor FoundationModelRunner {
         try await RunningModel.countTokens(entries, tools: tools, for: target, on: actorSystem)
     }
 
-    package distributed func run<Output>(
+    package distributed func start<Output>(
         _ request: ModelRunnerRequest, for target: ModelRunnerTarget, through connection: ModelConnection<Output>
-    ) async throws
+    )
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
-        await RunningModel.run(request, for: target, through: connection, on: actorSystem)
+        runs.start(request, for: target, through: connection, on: actorSystem)
     }
+
+    package distributed func answer<Output>(
+        _ answer: ToolAnswer.Crossing, toCall call: String, through connection: ModelConnection<Output>
+    )
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        runs.answer(answer, toCall: call, through: connection.id)
+    }
+
+    package distributed func cancel<Output>(_ connection: ModelConnection<Output>)
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        runs.cancel(connection.id)
+    }
+
+    /// Active while it runs a request.
+    package func shouldDeactivate() async -> Bool { runs.isIdle }
 }
 
 /// ``ModelRunner`` on a node that runs models from its own files.
 @VirtualActor
 package distributed actor LocalModelRunner {
     package typealias ActorSystem = ClusterSystem
+
+    private let runs = ModelRuns()
 
     package static var placement: Placement { .require([.localModels]) }
 
@@ -119,12 +160,27 @@ package distributed actor LocalModelRunner {
         try await RunningModel.countTokens(entries, tools: tools, for: target, on: actorSystem)
     }
 
-    package distributed func run<Output>(
+    package distributed func start<Output>(
         _ request: ModelRunnerRequest, for target: ModelRunnerTarget, through connection: ModelConnection<Output>
-    ) async throws
+    )
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
-        await RunningModel.run(request, for: target, through: connection, on: actorSystem)
+        runs.start(request, for: target, through: connection, on: actorSystem)
     }
+
+    package distributed func answer<Output>(
+        _ answer: ToolAnswer.Crossing, toCall call: String, through connection: ModelConnection<Output>
+    )
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        runs.answer(answer, toCall: call, through: connection.id)
+    }
+
+    package distributed func cancel<Output>(_ connection: ModelConnection<Output>)
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        runs.cancel(connection.id)
+    }
+
+    /// Active while it runs a request.
+    package func shouldDeactivate() async -> Bool { runs.isIdle }
 }
 
 /// A model request as it travels to a runner: what the model reads, without the agent's tools
@@ -135,6 +191,57 @@ package struct ModelRunnerRequest: Codable, Sendable {
     package let toolCallsLeft: Int?
     package let tools: [ToolDefinition]
     package let purpose: ModelRequestPurpose
+}
+
+/// The requests a runner runs, each by the connection it answers through: the request's task, and
+/// the answers its model waits for to its tool calls. Kept by the runner while it's active.
+final class ModelRuns: Sendable {
+    private struct Running {
+        var tasks: [ClusterSystem.ActorID: Task<Void, Never>] = [:]
+        var calls: [ClusterSystem.ActorID: [String: ToolReply]] = [:]
+    }
+
+    private let running = Mutex(Running())
+
+    /// Whether it runs nothing: a runner that doesn't may be deactivated.
+    var isIdle: Bool { running.withLock { $0.tasks.isEmpty } }
+
+    /// `request` run on this node, answered through `connection`, until it's over or cancelled.
+    func start<Output>(
+        _ request: ModelRunnerRequest, for target: ModelRunnerTarget, through connection: ModelConnection<Output>,
+        on system: ClusterSystem
+    )
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        let id = connection.id
+        running.withLock {
+            $0.tasks[id] = Task {
+                await RunningModel.run(request, for: target, through: connection, keeping: self, on: system)
+                self.running.withLock {
+                    $0.tasks[id] = nil
+                    $0.calls[id] = nil
+                }
+            }
+        }
+    }
+
+    /// The model's call `call`, in the request answered through `connection`, waits for `reply`.
+    func waits(_ reply: ToolReply, forCall call: String, through connection: ClusterSystem.ActorID) {
+        running.withLock { $0.calls[connection, default: [:]][call] = reply }
+    }
+
+    /// The turn's answer to the model's call `call`: none waits for it once the request is over.
+    func answer(_ answer: ToolAnswer.Crossing, toCall call: String, through connection: ClusterSystem.ActorID) {
+        running.withLock { $0.calls[connection]?.removeValue(forKey: call) }?.give(ToolAnswer(answer))
+    }
+
+    /// The request answered through `connection` stopped: its model stops with it.
+    func cancel(_ connection: ClusterSystem.ActorID) {
+        let task = running.withLock {
+            $0.calls[connection] = nil
+            return $0.tasks.removeValue(forKey: connection)
+        }
+        task?.cancel()
+    }
 }
 
 /// A runner's authority: it runs a model and takes no action, so it grants nothing.
@@ -170,42 +277,52 @@ enum RunningModel {
         }
     }
 
-    /// Runs the request on this node's model, sending each event back through `connection`, and
-    /// asking it for each tool call's answer.
+    /// Runs the request on this node's model, telling `connection` each thing it does, one short
+    /// call each. A tool call's answer comes back to `runs`, where the model waits for it. A
+    /// connection that can't be told any more ends the run: no one waits for it.
     static func run<Output>(
         _ request: ModelRunnerRequest,
         for target: ModelRunnerTarget,
         through connection: ModelConnection<Output>,
+        keeping runs: ModelRuns,
         on system: ClusterSystem
     ) async
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
         do {
-            let endpoint = try await make(target, on: system)
-            let events = endpoint.stream(
-                request: ModelRequest(
-                    input: (), entries: request.entries, reasoning: request.reasoning,
-                    toolCallsLeft: request.toolCallsLeft),
-                tools: request.tools.map(AnyTool.init(offered:)),
-                authority: NoEffects(),
-                generating: Output.self,
-                purpose: request.purpose
-            )
-            for await event in events {
-                switch event {
-                case .activity(let activity): try await connection.activity(activity)
-                case .partialUpdated(let content): try await connection.partial(content)
-                case .usage(let usage): try await connection.usage(usage)
-                case .contextUsage(let usage): try await connection.contextUsage(usage)
-                case .generated(let output): try await connection.generated(output)
-                case .failed(let error): try await connection.failed(error)
-                case .toolCall(let toolCall):
-                    // The turn stopped listening: the request is over, and the model stops with it.
-                    guard let answer = try await connection.call(toolCall.call) else { return }
-                    toolCall.reply.give(ToolAnswer(answer))
+            do {
+                let endpoint = try await make(target, on: system)
+                let events = endpoint.stream(
+                    request: ModelRequest(
+                        input: (), entries: request.entries, reasoning: request.reasoning,
+                        toolCallsLeft: request.toolCallsLeft),
+                    tools: request.tools.map(AnyTool.init(offered:)),
+                    authority: NoEffects(),
+                    generating: Output.self,
+                    purpose: request.purpose
+                )
+                for await event in events {
+                    switch event {
+                    case .activity(let activity): try await connection.activity(activity)
+                    case .partialUpdated(let content): try await connection.partial(content)
+                    case .usage(let usage): try await connection.usage(usage)
+                    case .contextUsage(let usage): try await connection.contextUsage(usage)
+                    case .generated(let output): try await connection.generated(output)
+                    case .failed(let error): try await connection.failed(error)
+                    case .toolCall(let toolCall):
+                        // Kept before the turn hears of it, so an answer as quick as the call finds it.
+                        runs.waits(toolCall.reply, forCall: toolCall.call.id, through: connection.id)
+                        try await connection.call(toolCall.call)
+                    }
                 }
+            } catch let error as ModelEndpointError {
+                try await connection.failed(error)
             }
+            // Cancelled by whoever asked: they stopped listening, and nothing is told.
+            guard !Task.isCancelled else { return }
+            try await connection.finished()
         } catch {
-            try? await connection.failed(failure(error))
+            system.log.warning(
+                "A model request's connection can't be told", metadata: ["connection": "\(connection.id)", "error": "\(error)"])
         }
     }
 
@@ -225,12 +342,4 @@ enum RunningModel {
         }
     }
 
-    /// An error as it crosses back: the model's own, or what went wrong, said.
-    private static func failure(_ error: any Error) -> ModelEndpointError {
-        switch error {
-        case let error as ModelEndpointError: error
-        case is CancellationError: .cancelled
-        default: .requestFailed(String(describing: error))
-        }
-    }
 }

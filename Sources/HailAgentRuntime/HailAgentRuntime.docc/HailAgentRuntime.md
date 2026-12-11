@@ -9,7 +9,7 @@ arrives, passivated when idle, and recovered from its journal. It handles one tu
 model's tool calls are answered inside the same model request.
 
 The host installs ``AgentRuntimePlugin`` on its cluster node, with its definitions, tools, models,
-workspaces, authority and context compaction. ``AgentStream`` follows a turn while it runs, typed.
+workspaces, authority and context compaction. ``Agent/streamResponse(to:id:generating:)`` follows a turn while it runs, typed.
 
 Before each model request, the history is assembled into a prompt and, when it nears the model's
 window, compacted by the host's ``ContextCompactor``.
@@ -20,7 +20,6 @@ window, compacted by the host's ``ContextCompactor``.
 
 - ``Agent``
 - ``AgentRuntimePlugin``
-- ``AgentStream``
 - ``AgentConnection``
 - ``ActiveAgentIndex``
 

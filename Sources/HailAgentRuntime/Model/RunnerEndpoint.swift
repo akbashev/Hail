@@ -1,6 +1,7 @@
 import AnyLanguageModel
 package import DistributedCluster
 package import HailCore
+import Logging
 import VirtualActors
 
 /// An agent's runner: the one its model's provider can run on.
@@ -48,12 +49,30 @@ enum Runner: Sendable {
         }
     }
 
-    func run<Output>(_ request: ModelRunnerRequest, for target: ModelRunnerTarget, through connection: ModelConnection<Output>) async throws
+    func start<Output>(_ request: ModelRunnerRequest, for target: ModelRunnerTarget, through connection: ModelConnection<Output>) async throws
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
         switch self {
-        case .anyNode(let runner): try await runner.run(request, for: target, through: connection)
-        case .foundationModels(let runner): try await runner.run(request, for: target, through: connection)
-        case .localModels(let runner): try await runner.run(request, for: target, through: connection)
+        case .anyNode(let runner): try await runner.start(request, for: target, through: connection)
+        case .foundationModels(let runner): try await runner.start(request, for: target, through: connection)
+        case .localModels(let runner): try await runner.start(request, for: target, through: connection)
+        }
+    }
+
+    func answer<Output>(_ answer: ToolAnswer.Crossing, toCall call: String, through connection: ModelConnection<Output>) async throws
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        switch self {
+        case .anyNode(let runner): try await runner.answer(answer, toCall: call, through: connection)
+        case .foundationModels(let runner): try await runner.answer(answer, toCall: call, through: connection)
+        case .localModels(let runner): try await runner.answer(answer, toCall: call, through: connection)
+        }
+    }
+
+    func cancel<Output>(_ connection: ModelConnection<Output>) async throws
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendable {
+        switch self {
+        case .anyNode(let runner): try await runner.cancel(connection)
+        case .foundationModels(let runner): try await runner.cancel(connection)
+        case .localModels(let runner): try await runner.cancel(connection)
         }
     }
 }
@@ -113,18 +132,38 @@ struct RunnerEndpoint: ModelEndpoint {
         )
         let (runner, target, system) = (runner, target, actorSystem)
         return AsyncStream { continuation in
-            let work = Task {
-                let connection = ModelConnection<Output>(actorSystem: system, events: continuation)
+            let (endings, ending) = AsyncStream.makeStream(of: ModelRequestEnding.self, bufferingPolicy: .bufferingNewest(1))
+            let connection = ModelConnection<Output>(
+                actorSystem: system, events: continuation, ending: ending, runner: runner)
+            // The request's one task: it holds the connection until the request ends, however it does.
+            Task {
                 do {
-                    try await runner.run(sent, for: target, through: connection)
+                    try await runner.start(sent, for: target, through: connection)
                 } catch {
                     continuation.yield(.failed(Self.failure(error)))
+                    continuation.finish()
+                    return
+                }
+                switch await endings.first(where: { _ in true }) {
+                case .finished, nil:
+                    break
+                case .cancelled:
+                    // Whoever asked stopped listening: the model stops too.
+                    do {
+                        try await runner.cancel(connection)
+                    } catch {
+                        system.log.warning("A model request wasn't cancelled", metadata: ["error": "\(error)"])
+                    }
+                case .runnerGone:
+                    continuation.yield(.failed(.unavailable))
                 }
                 continuation.finish()
-                // Held until the request is over: the runner sends through it until then.
                 withExtendedLifetime(connection) {}
             }
-            continuation.onTermination = { _ in work.cancel() }
+            continuation.onTermination = { termination in
+                guard case .cancelled = termination else { return }
+                ending.yield(.cancelled)
+            }
         }
     }
 

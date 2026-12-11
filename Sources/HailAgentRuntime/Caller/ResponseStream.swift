@@ -4,6 +4,28 @@ import DistributedCluster
 import Synchronization
 
 extension Agent {
+    /// Its reply to `input`, like Foundation Models' `respond(to:)`: ``streamResponse(to:id:generating:)``,
+    /// collected. Whoever asks gets only the reply; one that stops waiting stops the turn, as a reader
+    /// that stops reading does.
+    ///
+    /// Asked again with the same `id`, it isn't answered twice: the reply it gave is given again.
+    public nonisolated func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+        to input: Input,
+        id: InputID = InputID(),
+        generating type: Output.Type = Output.self
+    ) async throws -> Output
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        try await streamResponse(to: input, id: id, generating: type).collect().content
+    }
+
+    @available(*, deprecated, renamed: "respond(to:)")
+    public nonisolated func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+        _ input: Input
+    ) async throws -> Output
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        try await respond(to: input)
+    }
+
     /// Its response to `input`, as it's made, like Foundation Models' `streamResponse(to:)`: every
     /// update of the turn, read in the reader's own task, and ``ResponseStream/collect()`` for the
     /// reply. A reader that stops reading, or lets go of the stream, stops the turn.
@@ -82,6 +104,7 @@ extension Agent {
             // agent is idle after the turns they went into. An input for a turn that's ending is
             // held here until the agent is idle after it, and given again. Stopped, it stops the
             // turns.
+            let opened = OpenedTurns()
             let task = Task {
                 var sent: Set<TurnID> = []
                 var over: Set<TurnID> = []
@@ -95,24 +118,38 @@ extension Agent {
                             try Task.checkCancellation()
                             receipt = try await agent.receive(input, id: id, through: connection)
                         }
-                        if case .taken(let turn) = receipt { sent.insert(turn) }
+                        if case .taken(let turn) = receipt {
+                            sent.insert(turn)
+                            opened.add(turn)
+                        }
                     }
                     while !sent.isSubset(of: over), let turn = await idling.next() { over.insert(turn) }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
-                if Task.isCancelled {
-                    // Told from a task of its own: this one's cancelled, and so would its calls be.
-                    let turns = sent
-                    await Task { for turn in turns { try? await agent.stop(turn) } }.value
-                }
                 // The inbox lives as long as the stream: the agent's turns send to it until then.
                 withExtendedLifetime(connection) {}
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { termination in
+                task.cancel()
+                // Its reader stopped reading: the turns it opened stop, told from a task of their
+                // own, as the stream's is cancelled. One that ended, answered or failed, stops nothing.
+                guard case .cancelled = termination else { return }
+                Task {
+                    for turn in opened.turns { try? await agent.stop(turn) }
+                    withExtendedLifetime(connection) {}
+                }
+            }
         }
         return ResponseStream(updates: updates, latest: latest)
+    }
+
+    /// The turns a stream's inputs went into, for stopping them when its reader stops reading.
+    final class OpenedTurns: Sendable {
+        private let opened = Mutex<Set<TurnID>>([])
+        func add(_ turn: TurnID) { opened.withLock { _ = $0.insert(turn) } }
+        var turns: Set<TurnID> { opened.withLock { $0 } }
     }
 
     /// What a response comes to: the reply, and the turn that gave it.

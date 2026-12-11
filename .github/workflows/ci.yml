@@ -16,7 +16,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: swift:6.4-noble
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: test
         timeout-minutes: 30
         run: swift test
@@ -24,7 +24,7 @@ jobs:
   macos:
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Swift
         run: swift --version
       - name: test

@@ -39,7 +39,7 @@ struct ModelRunnerTests {
         for index in 0..<12 {
             let agentID = AgentID(role: Role("scout"), contextID: AgentContextID("runner-\(index)"))
             let agent = try await linux.agent(agentID)
-            let reply: String = try await agent.respond("Where are you?")
+            let reply: String = try await agent.respond(to: "Where are you?")
             // The tool runs in the agent's turn, on its node: what the model answers comes from there.
             let toolRanOn = try #require(seen.toolNodes.last)
             #expect(reply == "The tool ran on \(toolRanOn).")

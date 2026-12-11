@@ -1,4 +1,4 @@
-public import AnyLanguageModel
+import AnyLanguageModel
 public import Distributed
 public import DistributedCluster
 public import EventSourcing

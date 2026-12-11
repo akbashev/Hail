@@ -411,8 +411,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                     .modelRequestCompleted(
                         id: requestID,
                         usage: usage,
-                        durationMilliseconds: ReasoningLoop<ClockType>.durationMilliseconds(
-                            since: startedAt, now: clock.now),
+                        durationMilliseconds: Int(startedAt.duration(to: clock.now) / .milliseconds(1)),
                         at: Date()
                     )
                 )
@@ -424,8 +423,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                         .modelRequestFailed(
                             id: requestID,
                             error: ReasoningLoop<ClockType>.mapRequestError(requestError),
-                            durationMilliseconds: ReasoningLoop<ClockType>.durationMilliseconds(
-                                since: startedAt, now: clock.now),
+                            durationMilliseconds: Int(startedAt.duration(to: clock.now) / .milliseconds(1)),
                             at: Date()
                         ))
                 } catch {
@@ -868,8 +866,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 "Turn ended",
                 metadata: [
                     "agentID": .string(agentID.rawValue),
-                    "durationMs": .string(
-                        "\(Self.durationMilliseconds(since: turnStartedAt, now: clock.now))"),
+                    "took": .string("\(turnStartedAt.duration(to: clock.now))"),
                 ]
             )
         }
@@ -1301,7 +1298,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
             metadata: [
                 "agentID": .string(agentID.rawValue),
                 "tool": .string(call.name),
-                "durationMs": .string("\(Self.durationMilliseconds(since: startedAt, now: clock.now))"),
+                "took": .string("\(startedAt.duration(to: clock.now))"),
             ]
         )
         let result = execution.result
@@ -1404,15 +1401,5 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
             return map(modelError: modelError)
         }
         return .infrastructureFailure(String(describing: error))
-    }
-
-    private static func durationMilliseconds(since start: ClockType.Instant, now: ClockType.Instant)
-        -> Int
-    {
-        let components = start.duration(to: now).components
-        let milliseconds =
-            components.seconds.multipliedReportingOverflow(by: 1_000).partialValue
-            + components.attoseconds / 1_000_000_000_000_000
-        return max(0, Int(milliseconds))
     }
 }

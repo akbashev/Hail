@@ -154,12 +154,12 @@ public distributed actor Agent: AsyncSequence {
         if let turn = state.history.open {
             switch interruptedTurns {
             case .resume:
-                let stream = AgentStream<String>(actorSystem: actorSystem)
+                // No one asked for it again: what it does goes nowhere.
+                let nowhere = AgentConnection<String>(actorSystem: actorSystem) { _ in }
                 Task {
-                    defer { stream.finish() }
                     do {
                         try await self.begin(
-                            turn.input.content, opening: .resumed(turn), turn: turn.id, through: stream.connection
+                            turn.input.content, opening: .resumed(turn), turn: turn.id, through: nowhere
                         ).task.value
                     } catch {
                         actorSystem.log.error(
@@ -454,37 +454,6 @@ public distributed actor Agent: AsyncSequence {
             stop: { try await turn.stop() }, task: task)
         current = opened
         return opened
-    }
-
-    /// Its reply to `input`, as one call, like Foundation Models' `respond(to:)`: the turn runs
-    /// here, on its node, and only the reply goes back to whoever asked. A caller that stops waiting
-    /// stops the turn. Callers that want what the turn does on the way use
-    /// ``streamResponse(to:generating:)``.
-    ///
-    /// Asked again with the same `id`, it isn't answered twice: the reply it gave is given again.
-    public distributed func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
-        to input: Input,
-        id: InputID = InputID()
-    ) async throws -> Output
-    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        let replies = TurnReplies<Output>()
-        let connection = AgentConnection<Output>(actorSystem: actorSystem) { update in replies.saw(update) }
-        guard case .taken(let turn) = try await receive(input, id: id, through: connection) else {
-            throw AgentRuntimeError.busy(.responding)
-        }
-        return try await withTaskCancellationHandler {
-            try await replies.reply(of: turn)
-        } onCancel: {
-            _ = Task { try await self.stop(turn) }
-        }
-    }
-
-    @available(*, deprecated, renamed: "respond(to:)")
-    public distributed func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
-        _ input: Input
-    ) async throws -> Output
-    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        try await respond(to: input)
     }
 
     /// Whether a turn is open on this actor: the live signal the `AgentObserver` uses.

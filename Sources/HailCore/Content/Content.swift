@@ -56,7 +56,7 @@ public struct Text: Codable, Sendable, Hashable, CustomStringConvertible {
 
     /// `string`, as it's written: refused when it says nothing.
     public init(_ string: String) throws(EmptyText) {
-        guard !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw EmptyText() }
+        guard !string.trimmed().isEmpty else { throw EmptyText() }
         self.rawValue = string
     }
 

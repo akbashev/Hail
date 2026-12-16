@@ -11,8 +11,8 @@ import Testing
 struct TokenEstimatorTests {
     private let estimator = TokenEstimator()
 
-    private func prompt(_ content: String) -> Transcript.Entry {
-        .prompt(.init(segments: [.text(.init(content: content))]))
+    private func prompt(_ content: String) throws -> ModelEntry {
+        .prompt(try Content(content))
     }
 
     @Test("text costs its characters at four per token")
@@ -27,14 +27,14 @@ struct TokenEstimatorTests {
 
     @Test("a longer message costs more")
     func longerCostsMore() async throws {
-        let short = try await estimator.estimate(messages: [prompt("hi")], tools: [])
-        let long = try await estimator.estimate(messages: [prompt(String(repeating: "hello ", count: 50))], tools: [])
+        let short = try await estimator.estimate(messages: [try prompt("hi")], tools: [])
+        let long = try await estimator.estimate(messages: [try prompt(String(repeating: "hello ", count: 50))], tools: [])
         #expect(long > short)
     }
 
     @Test("request estimation includes serialized tool schemas")
     func requestIncludesTools() async throws {
-        let message = prompt("hello")
+        let message = try prompt("hello")
         let tool = TestToolDefinition.empty(
             name: "search",
             description: "Search the indexed workspace"
@@ -51,7 +51,7 @@ struct TokenEstimatorTests {
             messages.count * 100 + tools.count * 10
         })
         let count = try await estimator.estimate(
-            messages: [prompt("tiny")],
+            messages: [try prompt("tiny")],
             tools: []
         )
         #expect(count == 100)
@@ -60,13 +60,13 @@ struct TokenEstimatorTests {
     @Test("a configured tokenizer failure propagates")
     func exactTokenizerFailurePropagates() async {
         let estimator = TokenEstimator(exactCount: {
-            (_: [Transcript.Entry], _: [ToolDefinition]) async throws(AgentRuntimeError) -> Int in
+            (_: [ModelEntry], _: [ToolDefinition]) async throws(AgentRuntimeError) -> Int in
             throw AgentRuntimeError.infrastructureFailure("tokenizer unavailable")
         })
 
         await #expect(throws: AgentRuntimeError.infrastructureFailure("tokenizer unavailable")) {
             try await estimator.estimate(
-                messages: [prompt("tiny")],
+                messages: [try prompt("tiny")],
                 tools: []
             )
         }

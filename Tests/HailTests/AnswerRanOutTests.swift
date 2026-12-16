@@ -22,7 +22,7 @@ struct AnswerRanOutTests {
         let context: @Sendable () async -> TurnContext = { [agentID] in
             let promptContext = PromptContext(
                 agentID: agentID, definition: definition,
-                modelConfiguration: ModelConfiguration(model: try! AgentModel("test/fake")),
+                models: NonEmpty<[Model]>(Model(id: try! AgentModel("test/fake"), abilities: [.text])),
                 history: await journal.history, contextManifest: ContextManifest(items: []),
                 instructions: PromptAssemblyInstructions(task: "Rules: test."))
             return TurnContext(
@@ -36,12 +36,12 @@ struct AnswerRanOutTests {
             clock: ContinuousClock(), maxToolRounds: 8)
 
         let system = await ClusterSystem("answer-ran-out") { $0.bindPort = Int.random(in: 30_000...40_000) }
-        defer { _ = try? system.shutdown() }
+        defer { system.shutDownOffTasks() }
         let updates = UpdateTurns()
         let connection = AgentConnection<String>(actorSystem: system) { update in await updates.add(update.turn) }
         try await loop.run(
-            "weather",
-            opening: .received(.init(content: GeneratedContent("weather"), at: Date())),
+            try Content("weather"),
+            opening: .received(.init(content: try Content("weather"), at: Date())),
             through: connection)
 
         // Every update the run sent names the turn its journal opened.
@@ -60,7 +60,7 @@ struct AnswerRanOutTests {
             case .called: return "called"
             case .resulted: return "resulted"
             case .noticed(.answerRanOut, _): return "noticed"
-            case .replied(let reply): return "replied \(reply.content.textValue ?? "")"
+            case .replied(let reply): return "replied \(reply.content.asText)"
             case .failed: return "failed"
             default: return nil
             }
@@ -76,7 +76,7 @@ struct AnswerRanOutTests {
             Issue.record("The second request doesn't end with the notice")
             return
         }
-        #expect(prompt.segments.description.contains("your answer ran out while you were thinking"))
+        #expect(prompt.asText.contains("your answer ran out while you were thinking"))
         #expect(second.reasoning == .disabled)
     }
 }
@@ -105,7 +105,7 @@ private actor Journal {
 private final class RunsOutOnce: ModelEndpoint, Sendable {
     let model = "test/fake"
     let effectiveContextWindow: Int? = 16_384
-    let requests = Mutex<[(entries: [Transcript.Entry], reasoning: ModelReasoningOverride)]>([])
+    let requests = Mutex<[(entries: [ModelEntry], reasoning: ModelReasoningOverride)]>([])
 
     func stream<Input: Sendable, Output: Codable & Sendable & Generable>(
         request: ModelRequest<Input>, tools: [AnyTool], authority: any Authority, generating: Output.Type,

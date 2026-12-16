@@ -23,7 +23,7 @@ struct RepeatedFailureTests {
         let context: @Sendable () async -> TurnContext = { [agentID] in
             let promptContext = PromptContext(
                 agentID: agentID, definition: definition,
-                modelConfiguration: ModelConfiguration(model: try! AgentModel("test/fake")),
+                models: NonEmpty<[Model]>(Model(id: try! AgentModel("test/fake"), abilities: [.text])),
                 history: await journal.history, contextManifest: ContextManifest(items: []),
                 instructions: PromptAssemblyInstructions(task: "Rules: test."))
             return TurnContext(
@@ -42,18 +42,18 @@ struct RepeatedFailureTests {
             clock: ContinuousClock(), maxToolRounds: 10)
 
         let system = await ClusterSystem("repeated-failures") { $0.bindPort = Int.random(in: 30_000...40_000) }
-        defer { _ = try? system.shutdown() }
+        defer { system.shutDownOffTasks() }
         let connection = AgentConnection<String>(actorSystem: system) { _ in }
         try await loop.run(
-            "ask",
-            opening: .received(.init(content: GeneratedContent("ask"), at: Date())),
+            try Content("ask"),
+            opening: .received(.init(content: try Content("ask"), at: Date())),
             through: connection)
 
         let steps = await journal.events.compactMap { event -> String? in
             guard case .history(let history) = event else { return nil }
             switch history {
             case .resulted(let result, _): return result.output.textRepresentation
-            case .replied(let reply): return "replied \(reply.content.textValue ?? "")"
+            case .replied(let reply): return "replied \(reply.content.asText)"
             case .failed: return "failed"
             default: return nil
             }

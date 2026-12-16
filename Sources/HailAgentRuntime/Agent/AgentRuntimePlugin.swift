@@ -1,3 +1,4 @@
+public import AnySpeechModel
 public import DistributedCluster
 public import EventSourcing
 import Foundation
@@ -115,13 +116,20 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
     /// next turn, on the node the agent runs on. A missing or unavailable
     /// configuration is an error, not a reason to reuse an older model.
     public typealias ModelSelectionProvider =
-        @Sendable (_ request: ModelSelectionRequest, _ actorSystem: ClusterSystem) async throws -> ModelConfiguration
+        @Sendable (_ request: ModelSelectionRequest, _ actorSystem: ClusterSystem) async throws -> NonEmpty<[Model]>
 
     /// Host-owned extension point for model providers not built into Hail, on
     /// the node the agent runs on. Returning `nil` delegates to Hail's built-in
     /// provider routing.
     public typealias ModelEndpointProvider =
         @Sendable (_ request: ModelEndpointRequest, _ actorSystem: ClusterSystem) async throws -> (any ModelEndpoint)?
+
+    /// A host's own model that hears or talks, for an agent's model Hail doesn't make itself, on
+    /// the node the model runs on: one of any-speech-model's, as a host's language models are
+    /// AnyLanguageModel's. What it can do, it says itself. Returning `nil` leaves it to Hail's
+    /// providers.
+    public typealias SpeechModelProvider =
+        @Sendable (_ model: AgentModel, _ agentID: AgentID, _ actorSystem: ClusterSystem) async throws -> (any SpeechModel)?
 
     public static let pluginKey: Key = "$agentRuntime"
 
@@ -162,6 +170,9 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
     /// for, so the authority decides for them, as the host knows who that is.
     public let authority: @Sendable (ClusterSystem) -> any Authority
 
+    /// A host's own models that hear or talk.
+    public let speechModelProvider: SpeechModelProvider?
+
     public let workspaceProvider: WorkspaceProvider
 
     public let spawnConfigProvider: SpawnConfigProvider
@@ -200,6 +211,7 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         maxToolRounds: Int,
         routerConfiguration: ModelRouterConfiguration,
         modelEndpointProvider: ModelEndpointProvider? = nil,
+        speechModelProvider: SpeechModelProvider? = nil,
         turnToolsProvider: TurnToolsProvider? = nil,
         authority: @escaping @Sendable (ClusterSystem) -> any Authority,
         workspaceProvider: @escaping WorkspaceProvider,
@@ -221,6 +233,7 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         }
         self.routerConfiguration = routerConfiguration
         self.modelEndpointProvider = modelEndpointProvider
+        self.speechModelProvider = speechModelProvider
         self.deliveryTracker = AgentDeliveryTracker()
         self.maxToolRounds = maxToolRounds
         self.modelReasoningPolicy = modelReasoningPolicy
@@ -315,15 +328,16 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
             ?? .defaultDefinition(for: spawnConfig.agentID.role)
     }
 
-    /// The model the agent `agentID` asks, as the host selects it for an agent on this node.
-    public func modelConfiguration(
+    /// The models the agent `agentID` uses, in the order they're preferred, as the host selects
+    /// them for an agent on this node.
+    public func models(
         for agentID: AgentID
-    ) async throws(AgentRuntimeError) -> ModelConfiguration {
+    ) async throws(AgentRuntimeError) -> NonEmpty<[Model]> {
         do {
             return try await modelSelectionProvider(ModelSelectionRequest(agentID: agentID), try running().system)
         } catch {
             throw .configurationError(
-                "Could not resolve model configuration: \(error)"
+                "Could not resolve the agent's models: \(error)"
             )
         }
     }
@@ -344,7 +358,8 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         workspace: AgentWorkspace? = nil,
         executionPolicy: AgentExecutionPolicy = .autonomousWorkspace,
         authority: (any Authority)? = nil,
-        reasoningEffort: ReasoningEffort? = nil
+        reasoningEffort: ReasoningEffort? = nil,
+        contextWindow: Int? = nil
     ) async throws(ModelRouterError) -> any ModelEndpoint {
         let parsed: AgentModel
         do {
@@ -355,7 +370,8 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         do {
             return try await RunnerEndpoint.make(
                 for: ModelRunnerTarget(
-                    model: model, agentID: agentID, executionPolicy: executionPolicy, reasoningEffort: reasoningEffort),
+                    model: model, agentID: agentID, executionPolicy: executionPolicy, reasoningEffort: reasoningEffort,
+                    contextWindow: contextWindow),
                 provider: parsed.provider,
                 on: try running().system
             )
@@ -372,7 +388,8 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         workspace: AgentWorkspace? = nil,
         executionPolicy: AgentExecutionPolicy = .autonomousWorkspace,
         authority: (any Authority)? = nil,
-        reasoningEffort: ReasoningEffort? = nil
+        reasoningEffort: ReasoningEffort? = nil,
+        contextWindow: Int? = nil
     ) async throws -> any ModelEndpoint {
         try await running().router.endpoint(
             for: model,
@@ -380,8 +397,82 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
             workspace: workspace,
             executionPolicy: executionPolicy,
             authority: authority,
-            reasoningEffort: reasoningEffort
+            reasoningEffort: reasoningEffort,
+            contextWindow: contextWindow
         )
+    }
+
+    /// An agent's model that hears: asked on a node its provider can run on, as its other models
+    /// are, wherever the agent is.
+    package func hearing(for model: String, agentID: AgentID) async throws(ModelRouterError) -> RunnerHearing {
+        let parsed: AgentModel
+        do {
+            parsed = try AgentModel(model)
+        } catch {
+            throw .invalidModel(error)
+        }
+        do {
+            let system = try running().system
+            return RunnerHearing(
+                runner: try await Runner.of(agentID, provider: parsed.provider, on: system), model: model,
+                agentID: agentID, actorSystem: system)
+        } catch {
+            throw .endpointProviderFailed(parsed.provider, String(describing: error))
+        }
+    }
+
+    /// An agent's model that hears someone as they speak: asked on a node its provider can run on,
+    /// wherever the agent is.
+    package func listening(for model: String, agentID: AgentID) async throws(ModelRouterError) -> RunnerListening {
+        let parsed: AgentModel
+        do {
+            parsed = try AgentModel(model)
+        } catch {
+            throw .invalidModel(error)
+        }
+        do {
+            let system = try running().system
+            return RunnerListening(
+                runner: try await Runner.of(agentID, provider: parsed.provider, on: system), model: model,
+                agentID: agentID, actorSystem: system)
+        } catch {
+            throw .endpointProviderFailed(parsed.provider, String(describing: error))
+        }
+    }
+
+    /// The model that hears someone as they speak that this node makes, with its own configuration.
+    package func localListening(for model: String, agentID: AgentID) async throws -> any LiveSpeechTranscriptionModel {
+        try await running().router.listening(for: model, agentID: agentID)
+    }
+
+    /// An agent's model that talks: asked on a node its provider can run on, wherever the agent is.
+    package func talking(for model: String, agentID: AgentID) async throws(ModelRouterError) -> RunnerTalking {
+        let parsed: AgentModel
+        do {
+            parsed = try AgentModel(model)
+        } catch {
+            throw .invalidModel(error)
+        }
+        do {
+            let system = try running().system
+            return RunnerTalking(
+                runner: try await Runner.of(agentID, provider: parsed.provider, on: system), model: model,
+                agentID: agentID, actorSystem: system)
+        } catch {
+            throw .endpointProviderFailed(parsed.provider, String(describing: error))
+        }
+    }
+
+    /// The model that talks this node makes, with its own configuration: what a runner on this node
+    /// asks.
+    package func localTalking(for model: String, agentID: AgentID) async throws -> any SpeechSynthesisModel {
+        try await running().router.talking(for: model, agentID: agentID)
+    }
+
+    /// The model that hears this node makes, with its own configuration: what a runner on this node
+    /// asks.
+    package func localHearing(for model: String, agentID: AgentID) async throws -> any SpeechTranscriptionModel {
+        try await running().router.hearing(for: model, agentID: agentID)
     }
 
     // MARK: Agent directory
@@ -474,6 +565,9 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
             configuration: routerConfiguration,
             modelEndpointProvider: modelEndpointProvider.map { provider in
                 { @Sendable request in try await provider(request, system) }
+            },
+            speechModelProvider: speechModelProvider.map { provider in
+                { @Sendable model, agentID in try await provider(model, agentID, system) }
             }
         )
         let activeAgents = try await system.singleton.host(name: "\(Self.pluginKey)_active_index") {

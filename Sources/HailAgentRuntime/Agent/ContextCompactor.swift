@@ -55,10 +55,10 @@ public struct CompactionBudget: Sendable, Equatable {
 
 /// The exact input and output allowance for one summarization request.
 public struct CompactionSummaryRequest: Sendable {
-    public let entries: [Transcript.Entry]
+    public let entries: [ModelEntry]
     public let maxOutputTokens: Int
 
-    public init(entries: [Transcript.Entry], maxOutputTokens: Int) {
+    public init(entries: [ModelEntry], maxOutputTokens: Int) {
         self.entries = entries
         self.maxOutputTokens = maxOutputTokens
     }
@@ -148,16 +148,16 @@ public enum RequestMeasuring: Sendable {
 /// their results. A compactor replaces the history and the open turn's work, never the prefix's
 /// instructions.
 public struct PreparedRequest: Sendable {
-    public let prefix: [Transcript.Entry]
-    public let history: [Transcript.Entry]
+    public let prefix: [ModelEntry]
+    public let history: [ModelEntry]
     /// What the open turn answers, then its work so far.
-    public let openTurn: [Transcript.Entry]
+    public let openTurn: [ModelEntry]
     public let tools: [ToolDefinition]
 
     public init(
-        prefix: [Transcript.Entry],
-        history: [Transcript.Entry],
-        openTurn: [Transcript.Entry],
+        prefix: [ModelEntry],
+        history: [ModelEntry],
+        openTurn: [ModelEntry],
         tools: [ToolDefinition] = []
     ) {
         self.prefix = prefix
@@ -167,7 +167,7 @@ public struct PreparedRequest: Sendable {
     }
 
     /// The full request in provider order.
-    public var entries: [Transcript.Entry] {
+    public var entries: [ModelEntry] {
         prefix + history + openTurn
     }
 
@@ -180,13 +180,13 @@ public struct PreparedRequest: Sendable {
     /// arrive with what the turn answers, in the same message.
     public func receiving(_ arrivals: [Arrival]) -> PreparedRequest {
         guard !arrivals.isEmpty, case .prompt(let input)? = openTurn.first else { return self }
-        let arrived = arrivals.map { arrival in
-            Transcript.Segment.text(
-                .init(content: "\(arrival.call.name) finished meanwhile: \(arrival.output.textRepresentation)"))
-        }
+        // Each says which call finished: never nothing.
+        let arrived = arrivals.compactMap { arrival in
+            try? Text("\(arrival.call.name) finished meanwhile: \(arrival.output.textRepresentation)")
+        }.map(Part.text)
         return PreparedRequest(
             prefix: prefix, history: history,
-            openTurn: [.prompt(.init(segments: input.segments + arrived))] + openTurn.dropFirst(),
+            openTurn: [.prompt(input.appending(contentsOf: arrived))] + openTurn.dropFirst(),
             tools: tools)
     }
 }

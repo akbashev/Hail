@@ -21,6 +21,7 @@ let package = Package(
         .package(url: "https://github.com/turgai-labs/swift-distributed-actors.git", branch: "turgai-integration"),
         .package(url: "https://github.com/akbashev/cluster-virtual-actors.git", branch: "stable-references"),
         .package(url: "https://github.com/akbashev/cluster-event-sourcing.git", branch: "turgai-integration"),
+        .package(url: "https://github.com/turgai-labs/distributed-actor-sequence.git", branch: "main"),
         .package(
             // A response that says it reached its token limit, and the schema of a type that holds
             // itself, until upstream has them.
@@ -34,6 +35,9 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-log.git", from: "1.6.0"),
         .package(url: "https://github.com/swift-server/async-http-client.git", from: "1.21.0"),
         .package(url: "https://github.com/apple/swift-http-types", from: "1.0.0"),
+        // Models that hear and talk, as AnyLanguageModel is models that text. On a server it sends
+        // HTTP with AsyncHTTPClient, as Hail does.
+        .package(url: "https://github.com/turgai-labs/any-speech-model.git", branch: "main", traits: ["AsyncHTTPClient"]),
         .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0"..<"5.0.0"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.0.0"),
         // `swift package generate-documentation`: only for building the docs.
@@ -77,6 +81,7 @@ let package = Package(
                 "HailCore",
                 "ScopedEffect",
                 .product(name: "AnyLanguageModel", package: "AnyLanguageModel"),
+                .product(name: "AnySpeechModel", package: "any-speech-model"),
                 .product(name: "Subprocess", package: "swift-subprocess"),
                 .product(name: "Logging", package: "swift-log"),
                 .product(name: "AsyncHTTPClient", package: "async-http-client"),
@@ -93,10 +98,12 @@ let package = Package(
             dependencies: [
                 "HailCore",
                 "HailModelRuntime",
+                .product(name: "AnySpeechModel", package: "any-speech-model"),
                 "ScopedEffect",
                 .product(name: "DistributedCluster", package: "swift-distributed-actors"),
                 .product(name: "VirtualActors", package: "cluster-virtual-actors"),
                 .product(name: "EventSourcing", package: "cluster-event-sourcing"),
+                .product(name: "DistributedActorSequence", package: "distributed-actor-sequence"),
                 .product(name: "AnyLanguageModel", package: "AnyLanguageModel"),
                 .product(name: "Logging", package: "swift-log"),
             ],
@@ -106,7 +113,10 @@ let package = Package(
         ),
         .target(
             name: "Hail",
-            dependencies: ["HailCore", "HailModelRuntime", "HailAgentRuntime", "HailCompaction", "ScopedEffect"],
+            dependencies: [
+                "HailCore", "HailModelRuntime", "HailAgentRuntime", "HailCompaction", "ScopedEffect",
+                .product(name: "DistributedActorSequence", package: "distributed-actor-sequence"),
+            ],
             swiftSettings: [
                 .enableExperimentalFeature("Lifetimes")
             ]
@@ -127,6 +137,7 @@ let package = Package(
             name: "HailTests",
             dependencies: [
                 "Hail", "HailCore", "HailModelRuntime", "HailAgentRuntime", "ScopedEffect",
+                .product(name: "AnySpeechModel", package: "any-speech-model"),
                 .product(name: "EventSourcing", package: "cluster-event-sourcing"),
                 .product(name: "VirtualActors", package: "cluster-virtual-actors"),
                 .product(name: "HTTPTypes", package: "swift-http-types"),

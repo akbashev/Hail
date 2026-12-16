@@ -83,10 +83,10 @@ print("Scout replied:", response.content.content)
 
 To say more while it answers, give it a sequence of inputs: each one opens a turn, or joins the one that's running, which then answers all of it.
 
-Anyone can also follow an agent, whoever started its turns. Its activity carries the reply so far as content, which a follower that knows the reply's type reads as its partial:
+Anyone can also follow an agent, whoever started its turns and on whatever node it runs: the agent is a distributed sequence of its activity, which carries the reply so far as content, which a follower that knows the reply's type reads as its partial:
 
 ```swift
-for await activity in scout {
+for try await activity in scout {
     if case .turn(.progress(.partial(let content)), _) = activity {
         let soFar = try ChatReply.PartiallyGenerated(content)
         print(soFar.content ?? "")

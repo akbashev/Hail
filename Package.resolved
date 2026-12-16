@@ -1,13 +1,22 @@
 {
-  "originHash" : "772d5c0a6792678b862bb64858c433c39d71c2901506528f5dfb75ce1183a0c3",
+  "originHash" : "0fca8c4ed57dbb058d7b194124a374fc364a2677442f10de30e295b016c9c911",
   "pins" : [
+    {
+      "identity" : "any-speech-model",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/turgai-labs/any-speech-model.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "6023df3d2517c4c6a42be0a4fd6195b1f5fa1b2f"
+      }
+    },
     {
       "identity" : "anylanguagemodel",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/akbashev/AnyLanguageModel.git",
       "state" : {
         "branch" : "turgai-integration",
-        "revision" : "04e750e2b4493037b684c3890190febb67adbf2b"
+        "revision" : "0f1979703099254f8a41b8c14a9a8c59fd781d2a"
       }
     },
     {
@@ -35,6 +44,15 @@
       "state" : {
         "branch" : "stable-references",
         "revision" : "c2e128f57b2d6ada40856e2a0eb6bfef102c80f1"
+      }
+    },
+    {
+      "identity" : "distributed-actor-sequence",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/turgai-labs/distributed-actor-sequence.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "aa64f0317f0bac2f4b99a63c55e1166a82f31b70"
       }
     },
     {

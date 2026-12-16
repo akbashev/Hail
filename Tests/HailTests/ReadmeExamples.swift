@@ -2,6 +2,7 @@
 import AnyLanguageModel
 import DistributedCluster
 import Foundation
+import Hail
 import HailAgentRuntime
 import HailCompaction
 import HailCore
@@ -50,7 +51,7 @@ enum ReadmeExamples {
     }
 
     static func follow(scout: Agent) async throws {
-        for await activity in scout {
+        for try await activity in scout {
             if case .turn(.progress(.partial(let content)), _) = activity {
                 let soFar = try ChatReply.PartiallyGenerated(content)
                 print(soFar.content ?? "")
@@ -107,7 +108,7 @@ enum ReadmeExamples {
                 definitions[spawn.agentID.role]
             },
             modelSelectionProvider: { _, _ in
-                ModelConfiguration(model: try AgentModel("ollama/qwen3:8b"))
+                NonEmpty<[Model]>(Model(id: try AgentModel("ollama/qwen3:8b"), abilities: [.text]))
             },
             contextCompactor: SlidingWindowCompactor()
         )
@@ -124,7 +125,7 @@ enum ReadmeExamples {
         try ModelRouterConfiguration(
             temperature: 0.7,
             baseURLs: [.ollama: URL(string: "http://localhost:11434")!],
-            modelContextWindows: [try AgentModel("ollama/qwen3:8b"): 32_768]
+            capabilities: .stated([try AgentModel("ollama/qwen3:8b"): try ModelCapabilities(contextSize: 40_960)])
         )
     }
 }

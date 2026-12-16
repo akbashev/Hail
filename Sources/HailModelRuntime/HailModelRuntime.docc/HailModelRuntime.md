@@ -33,8 +33,6 @@ produced nothing is asked again.
 - ``ModelAccount``
 - ``ModelAvailability``
 - ``ModelUnavailability``
-- ``ModelDetails``
-- ``ModelContextWindowResolver``
 - ``OllamaContext``
 
 ### Failures

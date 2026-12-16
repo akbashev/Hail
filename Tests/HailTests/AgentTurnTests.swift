@@ -154,7 +154,7 @@ struct AgentTurnTests {
             model.holdNext()
             let received = Received()
             let opener = AgentConnection<String>(actorSystem: system) { received.add($0) }
-            let turn = try Self.turn(of: try await agent.receive("Find me a flight", id: id, through: opener))
+            let turn = try Self.turn(of: try await agent.receive(.content(try Content("Find me a flight")), id: id, through: opener))
             try await model.until { $0 == 1 }
 
             // Someone else with the same id doesn't take the turn over.
@@ -180,7 +180,7 @@ struct AgentTurnTests {
             let id = InputID(rawValue: "message-1")
             model.holdNext()
             let gone = AgentConnection<String>(actorSystem: system) { _ in }
-            let stopped = try Self.turn(of: try await agent.receive("Find me a flight", id: id, through: gone))
+            let stopped = try Self.turn(of: try await agent.receive(.content(try Content("Find me a flight")), id: id, through: gone))
             try await model.until { $0 == 1 }
             try await agent.stop(stopped)
             try await Self.until(within: .seconds(5)) { try await !agent.isWorking }
@@ -219,7 +219,7 @@ struct AgentTurnTests {
         try await withAgent(model: model) { agent, system in
             let id = InputID(rawValue: "message-1")
             let gone = AgentConnection<String>(actorSystem: system) { _ in throw Gone() }
-            let lost = try Self.turn(of: try await agent.receive("Find me a flight", id: id, through: gone))
+            let lost = try Self.turn(of: try await agent.receive(.content(try Content("Find me a flight")), id: id, through: gone))
             try await Self.until(within: .seconds(5)) { try await !agent.isWorking }
             let history = try await agent.history()
             #expect(history.closed.map(\.id) == [lost])
@@ -240,7 +240,7 @@ struct AgentTurnTests {
                 try await Task.sleep(for: .milliseconds(100))
                 received.add(update)
             }
-            _ = try await agent.receive("Write it out", id: InputID(), through: slow)
+            _ = try await agent.receive(.content(try Content("Write it out")), id: InputID(), through: slow)
             try await Self.until(within: .seconds(10)) {
                 received.updates.contains { if case .runCompleted = $0.event { true } else { false } }
             }
@@ -301,7 +301,7 @@ struct AgentTurnTests {
     func withAgent(model: any ModelEndpoint, _ body: (Agent, ClusterSystem) async throws -> Void) async throws {
         let store = MemoryEventStore()
         let system = await Self.node("connections", store: store, model: model)
-        defer { _ = try? system.shutdown() }
+        defer { system.shutDownOffTasks() }
         let node = await VirtualNode(actorSystem: system)
         system.cluster.join(endpoint: system.cluster.endpoint)
         try await system.cluster.joined(within: .seconds(30))
@@ -321,8 +321,8 @@ struct AgentTurnTests {
         let agents = await Self.node("connections-agents", store: store, model: model, ports: 30_000...34_999)
         let callers = await Self.node("connections-callers", store: store, model: model, ports: 35_000...39_999)
         defer {
-            _ = try? agents.shutdown()
-            _ = try? callers.shutdown()
+            agents.shutDownOffTasks()
+            callers.shutDownOffTasks()
         }
         let host = await VirtualNode(actorSystem: agents)
         agents.cluster.join(endpoint: agents.cluster.endpoint)
@@ -359,7 +359,7 @@ struct AgentTurnTests {
             },
             authority: { _ in FullAuthority() },
             workspaceProvider: { spawn in AgentWorkspace(rootPath: workspace.appending(path: spawn.workspaceID.rawValue).path) },
-            modelSelectionProvider: { _, _ in ModelConfiguration(model: try AgentModel("test/model")) }
+            modelSelectionProvider: { _, _ in NonEmpty<[Model]>(Model(id: try AgentModel("test/model"), abilities: [.text])) }
         )
     }
 
@@ -422,7 +422,7 @@ final class Listens: ModelEndpoint, Sendable {
     ) -> AsyncStream<ModelEvent<Output>> where Output.PartiallyGenerated: Sendable {
         let said = request.entries.compactMap { entry -> String? in
             guard case .prompt(let prompt) = entry else { return nil }
-            return prompt.segments.compactMap { if case .text(let text) = $0 { text.content } else { nil } }.joined()
+            return prompt.parts.compactMap { if case .text(let text) = $0 { text.rawValue } else { nil } }.joined()
         }
         requests.withLock { $0.append(said) }
         let holds = hold.withLock { hold -> Bool in

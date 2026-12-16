@@ -1,20 +1,9 @@
+import AnySpeechModel
 // A test may use all of Foundation, on Linux too.
 import Foundation
 import HailCore
 import HailModelRuntime
 import Testing
-
-private actor ContextWindowStore {
-    private var values: [AgentID: Int] = [:]
-
-    func set(_ value: Int, for agentID: AgentID) {
-        values[agentID] = value
-    }
-
-    func value(for agentID: AgentID) -> Int? {
-        return values[agentID]
-    }
-}
 
 private func agentID(_ rawValue: String) -> AgentID {
     guard let value = AgentID(rawValue: rawValue) else {
@@ -128,93 +117,147 @@ struct ModelRouteTests {
         }
     }
 
-    @Test("model-specific context windows override provider defaults")
-    func modelContextWindowOverridesProviderWindow() async throws {
+    @Test("an Ollama model runs with the agent's window")
+    func ollamaRunsWithTheAgentsWindow() async throws {
         let model = try AgentModel("ollama/qwen3.5:9b-mlx")
         let router = ModelRouter(
             configuration: try ModelRouterConfiguration(
                 temperature: 0.7,
                 baseURLs: [.ollama: URL(string: "http://localhost:11434")!],
-                contextWindows: [.ollama: 4_096],
-                modelContextWindows: [model: 131_072]
+                capabilities: .stated([model: try ModelCapabilities(contextSize: 131_072)])
             )
         )
 
         let endpoint = try await router.endpoint(
-            for: model.rawValue,
-            agentID: agentID("coder-main"),
-            workspace: AgentWorkspace(rootPath: "/tmp")
-        )
+            for: model.rawValue, agentID: agentID("coder-main"), contextWindow: 8_192)
 
-        #expect(endpoint.effectiveContextWindow == 131_072)
+        #expect(endpoint.effectiveContextWindow == 8_192)
     }
 
-    @Test("agent context windows are resolved per turn for shared models")
-    func agentContextWindowChangesApplyToTheNextTurn() async throws {
+    @Test("an Ollama model the agent gives no window runs with its server's, never its whole size")
+    func ollamaWithoutAWindowRunsWithItsServers() async throws {
         let model = try AgentModel("ollama/qwen3.5:9b-mlx")
-        let windows = ContextWindowStore()
-        await windows.set(8_192, for: agentID("profile-a"))
-        await windows.set(32_768, for: agentID("profile-b"))
-
-        let resolver = ModelContextWindowResolver(
-            configured: { _, agentID in
-                await windows.value(for: agentID)
-            }
-        )
         let router = ModelRouter(
             configuration: try ModelRouterConfiguration(
                 temperature: 0.7,
                 baseURLs: [.ollama: URL(string: "http://localhost:11434")!],
-                contextWindowResolver: resolver
+                capabilities: .stated([model: try ModelCapabilities(contextSize: 131_072)])
             )
         )
 
-        let firstA = try await router.endpoint(
-            for: model.rawValue,
-            agentID: agentID("profile-a"),
-            workspace: AgentWorkspace(rootPath: "/tmp")
-        )
-        let firstB = try await router.endpoint(
-            for: model.rawValue,
-            agentID: agentID("profile-b"),
-            workspace: AgentWorkspace(rootPath: "/tmp")
-        )
-        #expect(firstA.effectiveContextWindow == 8_192)
-        #expect(firstB.effectiveContextWindow == 32_768)
+        let endpoint = try await router.endpoint(for: model.rawValue, agentID: agentID("coder-main"))
 
-        await windows.set(65_536, for: agentID("profile-a"))
-        let secondA = try await router.endpoint(
-            for: model.rawValue,
-            agentID: agentID("profile-a"),
-            workspace: AgentWorkspace(rootPath: "/tmp")
-        )
-        #expect(secondA.effectiveContextWindow == 65_536)
+        #expect(endpoint.effectiveContextWindow == nil)
     }
 
-    @Test("invalid model context windows are rejected at construction")
-    func invalidModelContextWindowThrows() throws {
-        let model = try AgentModel("ollama/qwen3.5:9b-mlx")
-        #expect(
-            throws: ModelRouterConfigurationError.invalidModelContextWindow(model, 0)
-        ) {
-            try ModelRouterConfiguration(
+    @Test("a provider's model runs with its whole size, unless the agent keeps to less")
+    func providersModelRunsWithItsSize() async throws {
+        let model = try AgentModel("openai/gpt-5")
+        let router = ModelRouter(
+            configuration: try ModelRouterConfiguration(
                 temperature: 0.7,
-                modelContextWindows: [model: 0]
+                apiKeys: [.openAI: "test-key"],
+                capabilities: .stated([model: try ModelCapabilities(contextSize: 400_000, answerSize: 128_000)])
             )
+        )
+
+        let whole = try await router.endpoint(for: model.rawValue, agentID: agentID("coder-main"))
+        let kept = try await router.endpoint(
+            for: model.rawValue, agentID: agentID("coder-main"), contextWindow: 32_000)
+
+        #expect(whole.effectiveContextWindow == 400_000)
+        #expect(kept.effectiveContextWindow == 32_000)
+    }
+
+    @Test("a window more than the model takes is refused")
+    func windowBeyondTheModelIsRefused() async throws {
+        let model = try AgentModel("ollama/qwen3:8b")
+        let router = ModelRouter(
+            configuration: try ModelRouterConfiguration(
+                temperature: 0.7,
+                baseURLs: [.ollama: URL(string: "http://localhost:11434")!],
+                capabilities: .stated([model: try ModelCapabilities(contextSize: 40_960)])
+            )
+        )
+
+        await #expect(
+            throws: ModelRouterError.contextWindowBeyondModel(.ollama, "qwen3:8b", window: 65_536, size: 40_960)
+        ) {
+            try await router.endpoint(for: model.rawValue, agentID: agentID("coder-main"), contextWindow: 65_536)
         }
     }
 
-    @Test("host-declared model capabilities reject unsupported effort levels")
+    @Test("capabilities that can't be are refused")
+    func impossibleCapabilitiesAreRefused() {
+        #expect(throws: ModelCapabilitiesError.contextSize(0)) {
+            try ModelCapabilities(contextSize: 0)
+        }
+        #expect(throws: ModelCapabilitiesError.answerSize(-1)) {
+            try ModelCapabilities(answerSize: -1)
+        }
+        #expect(throws: ModelCapabilitiesError.reasoningTokenBudget(0)) {
+            try ModelCapabilities(
+                reasoning: ModelReasoningCapabilities(levels: [
+                    ModelReasoningLevel(effort: .high, encoding: .tokenBudget(0))
+                ]))
+        }
+        #expect(throws: ModelCapabilitiesError.duplicateReasoningEffort(.high)) {
+            try ModelCapabilities(
+                reasoning: ModelReasoningCapabilities(levels: [
+                    ModelReasoningLevel(effort: .high, encoding: .dynamic),
+                    ModelReasoningLevel(effort: .high, encoding: .tokenBudget(1)),
+                ]))
+        }
+    }
+
+    @Test("what's stated is filled from what's reported, which is asked only for what isn't known")
+    func statedIsFilledFromReported() async throws {
+        let model = try AgentModel("ollama/qwen3:8b")
+        let asked = AskedModels()
+        let reported = ModelCapabilitiesProvider { model in
+            await asked.ask(model)
+            return try ModelCapabilities(contextSize: 40_960, answerSize: 40_960, abilities: [.text, .hear])
+        }
+        let complete = try ModelCapabilities(
+            contextSize: 8_192, answerSize: 8_192, reasoning: ModelReasoningCapabilities(), abilities: [.text])
+
+        let filled = try await ModelCapabilitiesProvider.stated([model: try ModelCapabilities(contextSize: 8_192)])
+            .filled(from: reported).capabilities(model)
+        let stated = try await ModelCapabilitiesProvider.stated([model: complete])
+            .filled(from: reported).capabilities(model)
+
+        #expect(filled == (try ModelCapabilities(contextSize: 8_192, answerSize: 40_960, abilities: [.text, .hear])))
+        #expect(stated == complete)
+        #expect(await asked.models == [model])
+    }
+
+    @Test("a model that hears or talks is the host's when it makes it, else reached where its provider is")
+    func modelsThatHearAndTalk() async throws {
+        let router = ModelRouter(
+            configuration: try ModelRouterConfiguration(
+                temperature: 0.7, apiKeys: [.openAI: "test-key"],
+                baseURLs: [.ollama: URL(string: "http://localhost:11434")!]),
+            speechModelProvider: { model, _ in model.id.rawValue == "own" ? Hears(saying: "from the host") : nil })
+
+        let own = try await router.hearing(for: "openai/own", agentID: agentID("coder-main"))
+        #expect(try await own.transcribe(.encoded(Data("sound".utf8), .m4a), options: .init()).text == "from the host")
+        _ = try await router.hearing(for: "openai/gpt-4o-transcribe", agentID: agentID("coder-main"))
+        _ = try await router.talking(for: "ollama/phonon", agentID: agentID("coder-main"))
+        await #expect(throws: ModelRouterError.unsupportedProvider("anthropic")) {
+            _ = try await router.hearing(for: "anthropic/claude", agentID: agentID("coder-main"))
+        }
+    }
+
+    @Test("stated capabilities reject unsupported effort levels")
     func rejectsEffortOutsideConfiguredCapabilities() async throws {
         let model = try AgentModel("gemini/gemini-2.5-pro")
         let router = ModelRouter(
             configuration: try ModelRouterConfiguration(
                 temperature: 0.7,
-                reasoningCapabilities: [
-                    model: ModelReasoningCapabilities(
-                        supportedEfforts: [.minimal, .low, .medium, .high]
-                    )
-                ]
+                capabilities: .stated([
+                    model: try ModelCapabilities(
+                        reasoning: ModelReasoningCapabilities(supportedEfforts: [.minimal, .low, .medium, .high]))
+                ])
             )
         )
 
@@ -234,18 +277,19 @@ struct ModelRouteTests {
         }
     }
 
-    @Test("host mappings allow Gemini's non-string thinking controls")
+    @Test("stated levels allow Gemini's non-string thinking controls")
     func geminiUsesConfiguredThinkingEncoding() async throws {
         let model = try AgentModel("gemini/gemini-2.5-pro")
         let router = ModelRouter(
             configuration: try ModelRouterConfiguration(
                 temperature: 0.7,
                 apiKeys: [.gemini: "test-key"],
-                reasoningCapabilities: [
-                    model: ModelReasoningCapabilities(levels: [
-                        ModelReasoningLevel(effort: .high, encoding: .dynamic)
-                    ])
-                ]
+                capabilities: .stated([
+                    model: try ModelCapabilities(
+                        reasoning: ModelReasoningCapabilities(levels: [
+                            ModelReasoningLevel(effort: .high, encoding: .dynamic)
+                        ]))
+                ])
             )
         )
 
@@ -258,38 +302,19 @@ struct ModelRouteTests {
         #expect(endpoint.model == "gemini-2.5-pro")
     }
 
-    @Test("reasoning capabilities reject invalid token budgets")
-    func invalidReasoningTokenBudgetThrows() throws {
-        let model = try AgentModel("gemini/gemini-2.5-pro")
-        #expect(throws: ModelRouterConfigurationError.invalidReasoningTokenBudget(model, 0)) {
-            try ModelRouterConfiguration(
-                temperature: 0.7,
-                reasoningCapabilities: [
-                    model: ModelReasoningCapabilities(
-                        levels: [
-                            ModelReasoningLevel(
-                                effort: .high,
-                                encoding: .tokenBudget(0)
-                            )
-                        ]
-                    )
-                ]
-            )
-        }
-    }
-
-    @Test("Ollama maps the declared no-reasoning level to its think switch")
+    @Test("Ollama maps the stated no-reasoning level to its think switch")
     func ollamaAcceptsDeclaredNoReasoningLevel() async throws {
         let model = try AgentModel("ollama/qwen3:8b")
         let router = ModelRouter(
             configuration: try ModelRouterConfiguration(
                 temperature: 0.7,
                 baseURLs: [.ollama: URL(string: "http://localhost:11434")!],
-                reasoningCapabilities: [
-                    model: ModelReasoningCapabilities(levels: [
-                        ModelReasoningLevel(effort: .none, encoding: .disabled)
-                    ])
-                ]
+                capabilities: .stated([
+                    model: try ModelCapabilities(
+                        reasoning: ModelReasoningCapabilities(levels: [
+                            ModelReasoningLevel(effort: .none, encoding: .disabled)
+                        ]))
+                ])
             )
         )
 
@@ -327,22 +352,11 @@ struct ModelRouteTests {
             )
         }
     }
+}
 
-    @Test("reasoning capabilities reject duplicate effort levels")
-    func duplicateReasoningEffortThrows() throws {
-        let model = try AgentModel("gemini/gemini-2.5-pro")
-        #expect(throws: ModelRouterConfigurationError.duplicateReasoningEffort(model, .high)) {
-            try ModelRouterConfiguration(
-                temperature: 0.7,
-                reasoningCapabilities: [
-                    model: ModelReasoningCapabilities(
-                        levels: [
-                            ModelReasoningLevel(effort: .high, encoding: .dynamic),
-                            ModelReasoningLevel(effort: .high, encoding: .tokenBudget(1)),
-                        ]
-                    )
-                ]
-            )
-        }
-    }
+/// The models a provider of capabilities was asked about.
+private actor AskedModels {
+    private(set) var models: [AgentModel] = []
+
+    func ask(_ model: AgentModel) { models.append(model) }
 }

@@ -9,10 +9,8 @@ struct CompactionTests {
     private let agentID = AgentID(role: Role("coder"), contextID: AgentContextID("conversation"))
 
     @Test("summary requests carry transcript entries and an explicit output budget")
-    func summaryRequestIsTypedAtTheBoundary() {
-        let entries: [Transcript.Entry] = [
-            .prompt(.init(segments: [.text(.init(content: "old exchange"))]))
-        ]
+    func summaryRequestIsTypedAtTheBoundary() throws {
+        let entries: [ModelEntry] = [.prompt(try Content("old exchange"))]
         let request = CompactionSummaryRequest(entries: entries, maxOutputTokens: 2_048)
 
         #expect(request.entries == entries)

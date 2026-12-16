@@ -41,6 +41,9 @@ enum Generation<Output: Sendable>: Sendable {
 struct TurnProgress<Output: Sendable>: Sendable {
     let calls: TurnCalls
     let generation: Generation<Output>
+    /// The turn's tool rounds so far, as far as its history doesn't keep them: given back to the
+    /// model if it's asked again.
+    var rounds = ToolRounds()
 }
 
 /// The tool calls a turn made, as its limits count them: how many, against the turn's maximum,
@@ -172,7 +175,10 @@ enum TurnReducer {
             guard let partial = try? Output.PartiallyGenerated(content) else { return [] }
             return [.modelOutputPartialUpdated(content: partial, at: timestamp)]
 
-        case .usage, .contextUsage:
+        case .added(let part, let index):
+            return [.modelOutputAdded(part: part, index: index, at: timestamp)]
+
+        case .usage, .contextUsage, .toolRound:
             return []
 
         case .failed:
@@ -188,7 +194,7 @@ struct TurnContext: Sendable {
     /// The policy-owned request. Messages are always derived from this value,
     /// so prompt assembly and compaction cannot drift apart.
     var preparedRequest: PreparedRequest
-    var entries: [Transcript.Entry] { preparedRequest.entries }
+    var entries: [ModelEntry] { preparedRequest.entries }
     /// The derived turn context from which the request was assembled; handed
     /// to the compactor independently from request accounting.
     let promptContext: PromptContext
@@ -270,10 +276,6 @@ enum TurnOpening: Sendable {
 struct TurnRequest<Input: Sendable>: Sendable {
     let value: Input
     let request: PreparedRequest
-}
-
-private func transcriptSegments(_ output: ToolOutput) -> [Transcript.Segment] {
-    output.transcriptSegments
 }
 
 /// One agent turn, hosted as a value: builds context, drives the model/tool
@@ -517,8 +519,8 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
     /// final generated value (if any) through the connection. A failure is
     /// broadcast as ``AgentRunEvent/runFailed(error:at:)`` before it is
     /// rethrown, so consumers always see a terminal update.
-    func run<Input: Codable & Sendable, Output>(
-        _ input: Input,
+    func run<Output>(
+        _ input: Content,
         opening: TurnOpening,
         through connection: AgentConnection<Output>
     ) async throws(ReasoningLoopError) {
@@ -753,7 +755,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
     /// ``GeneratedContent`` at Hail's persistence boundary, preserving
     /// structured output without prescribing product-specific fields.
     private func summarize(
-        entries: [Transcript.Entry],
+        entries: [ModelEntry],
         maxOutputTokens: Int,
         endpoint: any ModelEndpoint
     ) async throws(AgentRuntimeError) -> GeneratedContent {
@@ -843,8 +845,8 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
     /// Runs one full agent turn: builds context, drives the model/tool loop,
     /// journals persistent events, forwards live updates, and broadcasts the
     /// final generated value (if any) through the connection.
-    private func runStreamingTurn<Input: Codable & Sendable, Output>(
-        input: Input,
+    private func runStreamingTurn<Output>(
+        input: Content,
         opening: TurnOpening,
         through connection: AgentConnection<Output>
     ) async throws(AgentRuntimeError) {
@@ -922,13 +924,22 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 session: &session,
                 endpoint: endpoint,
                 calls: TurnCalls(limit: maxToolRounds, count: opening.callsMade),
+                // A turn resumed after a restart lost what its model reasoned to make its calls, which
+                // a provider may want back with them: asked without thinking, it isn't.
+                thinking: opening.callsMade > 0 ? .disabled : nil,
                 heard: Settling.said(in: turnContext.promptContext.history),
                 through: connection
             )
         }
 
         let timestamp = Date()
-        try await emit(.history(.replied(AgentHistory.Reply(content: outcome.generatedContent, at: timestamp))))
+        let said: Content
+        do {
+            said = try Content(answer: outcome.generatedContent)
+        } catch {
+            throw .modelMisbehavior("The model answered nothing.")
+        }
+        try await emit(.history(.replied(AgentHistory.Reply(content: said, at: timestamp))))
         await broadcast(.responseRecorded(content: outcome, at: timestamp), to: connection)
         await broadcast(.runCompleted(at: Date()), to: connection)
     }
@@ -969,11 +980,12 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         thinking: ModelReasoningOverride? = nil,
         callsRanOut: Bool = false,
         heard: Int,
+        rounds: ToolRounds = ToolRounds(),
         through connection: AgentConnection<Output>
     ) async throws(AgentRuntimeError) -> Output
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
         try Self.checkCancellation()
-        switch try await requestTurn(
+        let (outcome, made) = try await requestTurn(
             input: input,
             schemas: schemas,
             modelTools: modelTools,
@@ -981,8 +993,10 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
             endpoint: endpoint,
             calls: calls,
             thinking: thinking,
+            rounds: rounds,
             through: connection
-        ) {
+        )
+        switch outcome {
         case .generated(let output):
             switch await settle(heard) {
             case .answer:
@@ -992,7 +1006,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 // it, the answer answers all of it. The tools it called have answered, and aren't
                 // run again. Whoever streams the turn is told the output they saw is discarded.
                 await broadcast(.modelOutputDiscarded(at: Date()), to: connection)
-                let rebuilt = try await rebuildContext(turnSnapshot)
+                let rebuilt = giving(made, back: try await rebuildContext(turnSnapshot))
                 let schemas = callsRanOut ? [] : session.schemas()
                 return try await runTurn(
                     input: TurnRequest(
@@ -1010,6 +1024,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                     thinking: thinking,
                     callsRanOut: callsRanOut,
                     heard: said,
+                    rounds: made,
                     through: connection
                 )
             }
@@ -1020,7 +1035,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 throw AgentRuntimeError.modelThoughtPastAnswer
             }
             try await emit(.history(.noticed(.answerRanOut, at: Date())))
-            let rebuilt = try await rebuildContext(turnSnapshot)
+            let rebuilt = giving(made, back: try await rebuildContext(turnSnapshot))
             let schemas = session.schemas()
             return try await runTurn(
                 input: TurnRequest(
@@ -1038,6 +1053,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 thinking: .disabled,
                 callsRanOut: callsRanOut,
                 heard: heard,
+                rounds: made,
                 through: connection
             )
         case .outOfShape(let calls, let written):
@@ -1047,7 +1063,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 throw AgentRuntimeError.modelAnswerOutOfShape(written: written)
             }
             try await emit(.history(.noticed(.answerOutOfShape(written: written), at: Date())))
-            let rebuilt = try await rebuildContext(turnSnapshot)
+            let rebuilt = giving(made, back: try await rebuildContext(turnSnapshot))
             let schemas = callsRanOut ? [] : session.schemas()
             return try await runTurn(
                 input: TurnRequest(
@@ -1065,6 +1081,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 thinking: thinking,
                 callsRanOut: callsRanOut,
                 heard: heard,
+                rounds: made,
                 through: connection
             )
         case .outOfCalls(let calls):
@@ -1072,7 +1089,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
             // calls it made have answered, and it says where the work stands.
             guard !callsRanOut else { throw AgentRuntimeError.toolCallsRanOut(limit: calls.limit) }
             try await emit(.history(.noticed(.toolCallsRanOut(limit: calls.limit), at: Date())))
-            let rebuilt = try await rebuildContext(turnSnapshot)
+            let rebuilt = giving(made, back: try await rebuildContext(turnSnapshot))
             return try await runTurn(
                 input: TurnRequest(
                     value: input.value, request: rebuilt.preparedRequest.receiving(arrivals).offering([])),
@@ -1089,6 +1106,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 thinking: thinking,
                 callsRanOut: true,
                 heard: heard,
+                rounds: made,
                 through: connection
             )
         case .overflowed(let calls):
@@ -1125,9 +1143,18 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 thinking: thinking,
                 callsRanOut: callsRanOut,
                 heard: heard,
+                rounds: made,
                 through: connection
             )
         }
+    }
+
+    /// `context` with the turn's tool rounds so far given back to the model, with their calls.
+    private func giving(_ rounds: ToolRounds, back context: TurnContext) -> TurnContext {
+        let promptContext = context.promptContext.with(toolRounds: rounds)
+        var given = context
+        given.preparedRequest = assemblePrompt(promptContext).offering(context.preparedRequest.tools)
+        return given
     }
 
     /// How many times a turn's model is told its answer ran out, and asked again.
@@ -1183,8 +1210,9 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         endpoint: any ModelEndpoint,
         calls: TurnCalls,
         thinking: ModelReasoningOverride? = nil,
+        rounds: ToolRounds,
         through connection: AgentConnection<Output>
-    ) async throws(AgentRuntimeError) -> TurnRequestOutcome<Output>
+    ) async throws(AgentRuntimeError) -> (TurnRequestOutcome<Output>, ToolRounds)
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
         let stream: AsyncStream<ModelEvent<Output>>
         let request = ModelRequest(
@@ -1225,7 +1253,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                     messages: input.request.entries
                 ),
                 stream: stream,
-                from: TurnProgress(calls: calls, generation: .pending)
+                from: TurnProgress(calls: calls, generation: .pending, rounds: rounds)
             ) { (progress: TurnProgress<Output>, event: ModelEvent<Output>) async throws(AgentRuntimeError) in
                 for update in TurnReducer.reduce(event: event, at: Date()) {
                     await broadcast(update, to: connection)
@@ -1242,10 +1270,14 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                     let ran = try await runToolCall(
                         toolCall.call, calls: progress.calls, in: &session, through: connection)
                     toolCall.reply.give(ran.answer)
-                    return TurnProgress(calls: ran.calls, generation: progress.generation)
+                    return TurnProgress(calls: ran.calls, generation: progress.generation, rounds: progress.rounds)
                 case .generated(let value):
-                    return TurnProgress(calls: progress.calls, generation: .generated(value))
-                case .usage, .contextUsage:
+                    return TurnProgress(calls: progress.calls, generation: .generated(value), rounds: progress.rounds)
+                case .toolRound(let round):
+                    var next = progress
+                    next.rounds = progress.rounds.keeping(round)
+                    return next
+                case .usage, .contextUsage, .added:
                     break
                 case .failed(let modelError):
                     throw Self.map(modelError: modelError)
@@ -1254,21 +1286,22 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
             }
         } catch {
             // The calls made before an overflow, or before an answer ran out, still count.
+            let made = error.state.rounds
             if error.error == .modelThoughtPastAnswer, error.state.calls.count > calls.count {
-                return .ranOut(error.state.calls)
+                return (.ranOut(error.state.calls), made)
             }
-            if case .toolCallsRanOut = error.error { return .outOfCalls(error.state.calls) }
+            if case .toolCallsRanOut = error.error { return (.outOfCalls(error.state.calls), made) }
             if case .modelAnswerOutOfShape(let written) = error.error {
-                return .outOfShape(error.state.calls, written: written)
+                return (.outOfShape(error.state.calls, written: written), made)
             }
             guard error.error == .contextLengthExceeded else { throw error.error }
-            return .overflowed(error.state.calls)
+            return (.overflowed(error.state.calls), made)
         }
 
         guard case .generated(let generated) = progress.generation else {
             throw AgentRuntimeError.modelMisbehavior("Model request ended without a generated output")
         }
-        return .generated(generated)
+        return (.generated(generated), progress.rounds)
     }
 
     /// Runs one tool call the model made, in the session: journaled before it runs, so replay

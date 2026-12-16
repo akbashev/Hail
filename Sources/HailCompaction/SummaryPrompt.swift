@@ -43,7 +43,7 @@ enum SummaryPrompt {
         fold: AgentHistory.Fold,
         task: String,
         outputBudget: Int
-    ) -> [Transcript.Entry] {
+    ) throws(EmptyText) -> [ModelEntry] {
         // Earlier inputs no longer kept word for word: the summary is now all there is of them.
         let transcript =
             (priorSummary.map { ["Summary so far:\n\($0.context.jsonString)"] } ?? [])
@@ -60,15 +60,15 @@ enum SummaryPrompt {
                 """
 
         return [
-            .instructions(.init(segments: [.text(.init(content: taskText))], toolDefinitions: [])),
-            .prompt(.init(segments: [.text(.init(content: transcript.joined(separator: "\n")))])),
+            .instructions(Content(.text(try Text(taskText)))),
+            .prompt(Content(.text(try Text(transcript.joined(separator: "\n"))))),
         ]
     }
 
     private static func render(_ turn: AgentHistory.ClosedTurn) -> [String] {
         let answer: [String] =
             switch turn.outcome {
-            case .replied(let reply): ["assistant: \(text(of: reply.content))"]
+            case .replied(let reply): ["assistant: \(reply.content.asText)"]
             case .failed, .cancelled, .interrupted: []
             }
         return [render(turn.input)] + turn.steps.map(render) + answer
@@ -79,7 +79,7 @@ enum SummaryPrompt {
     }
 
     private static func render(_ input: AgentHistory.Input) -> String {
-        "user: \(text(of: input.content))"
+        "user: \(input.content.asText)"
     }
 
     private static func render(_ step: AgentHistory.Step) -> String {
@@ -87,7 +87,7 @@ enum SummaryPrompt {
         case .called(let call, _):
             return "assistant called \(call.name)(\(call.arguments.jsonString))"
         case .resulted(let result, _):
-            let text = render(result.output.transcriptSegments)
+            let text = result.output.content?.asText ?? ""
             let bounded =
                 text.count > Self.maximumToolResultCharacters
                 ? String(text.prefix(Self.maximumToolResultCharacters)) + " …[truncated]"
@@ -98,20 +98,5 @@ enum SummaryPrompt {
         case .said(let more):
             return render(more)
         }
-    }
-
-    private static func text(of content: GeneratedContent) -> String {
-        if case .string(let text) = content.kind { return text }
-        return content.jsonString
-    }
-
-    private static func render(_ segments: [Transcript.Segment]) -> String {
-        segments.map { segment in
-            switch segment {
-            case .text(let value): return value.content
-            case .structure(let value): return value.content.jsonString
-            case .image: return "[image]"
-            }
-        }.joined(separator: "\n")
     }
 }

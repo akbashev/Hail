@@ -190,19 +190,19 @@ struct AvailableModelsTests {
 /// and has the model, and how many tokens it takes when it says.
 @Suite("Checking availability")
 struct CheckAvailabilityTests {
-    @Test("an Ollama server answers for the key's account, then shows the model")
+    @Test("an Ollama server answers for the key's account, then shows the model, and what it can do")
     func ollamaIsAvailable() async throws {
         let transport = ScriptedTransport(replies: [
             .init(#"{"Name":"someone","Plan":"free"}"#),
             .init(
-                #"{"modelfile":"FROM qwen3","model_info":{"general.architecture":"qwen3","qwen3.context_length":40960}}"#
+                #"{"modelfile":"FROM qwen3","model_info":{"general.architecture":"qwen3","qwen3.context_length":40960},"capabilities":["completion","vision","tools"]}"#
             ),
         ])
         let access = ModelAccess.ollama(baseURL: URL(string: "https://ollama.com")!, apiKey: "secret")
 
         #expect(
-            try await access.checkAvailability(of: "qwen3", transport: transport).details
-                == ModelDetails(contextSize: 40960))
+            try await access.checkAvailability(of: "qwen3", transport: transport).capabilities
+                == (try ModelCapabilities(contextSize: 40960, abilities: [.text, .see])))
         #expect(transport.requests.map(\.path) == ["/api/me", "/api/show"])
         #expect(transport.requests.map { $0.headerFields[.authorization] } == ["Bearer secret", "Bearer secret"])
         #expect(transport.bodies.last == Data(#"{"model":"qwen3"}"#.utf8))
@@ -240,12 +240,12 @@ struct CheckAvailabilityTests {
         #expect((unavailability.underlyingError as? HTTPTransportError)?.response?.status == outcome.status)
     }
 
-    @Test("an Ollama server of your own is asked for no account, and may not say a context length")
+    @Test("an Ollama server of your own is asked for no account, and may say nothing of the model")
     func ollamaWithoutAKey() async throws {
         let transport = ScriptedTransport(replies: [.init(#"{"modelfile":"FROM qwen3"}"#)])
         let access = ModelAccess.ollama(baseURL: OllamaLanguageModel.defaultBaseURL, apiKey: nil)
 
-        #expect(try await access.checkAvailability(of: "qwen3", transport: transport).details == ModelDetails())
+        #expect(try await access.checkAvailability(of: "qwen3", transport: transport).capabilities == .unknown)
         #expect(transport.requests.map(\.path) == ["/api/show"])
         #expect(transport.requests.map { $0.headerFields[.authorization] } == [nil])
     }
@@ -289,7 +289,9 @@ struct CheckAvailabilityTests {
             .checkAvailability(of: "claude-sonnet", transport: transport)
 
         #expect(availability.kind == kind)
-        #expect(availability.details == (kind == nil ? ModelDetails(contextSize: 1_000_000, answerSize: 128_000) : nil))
+        #expect(
+            availability.capabilities
+                == (kind == nil ? try ModelCapabilities(contextSize: 1_000_000, answerSize: 128_000) : nil))
         #expect(transport.requests.map(\.path) == ["/v1/models/claude-sonnet"])
     }
 
@@ -313,7 +315,9 @@ struct CheckAvailabilityTests {
             .checkAvailability(of: "gemini-pro", transport: transport)
 
         #expect(availability.kind == kind)
-        #expect(availability.details == (kind == nil ? ModelDetails(contextSize: 1_048_576, answerSize: 65_536) : nil))
+        #expect(
+            availability.capabilities
+                == (kind == nil ? try ModelCapabilities(contextSize: 1_048_576, answerSize: 65_536) : nil))
         #expect(transport.requests.map(\.path) == ["/v1beta/models/gemini-pro"])
     }
 
@@ -448,8 +452,8 @@ private final class WaitingForCancellation: HTTPTransport, Sendable {
 
 extension ModelAvailability {
     /// What checking it learned, when it's available.
-    fileprivate var details: ModelDetails? {
-        if case .available(let details) = self { details } else { nil }
+    fileprivate var capabilities: ModelCapabilities? {
+        if case .available(let capabilities) = self { capabilities } else { nil }
     }
 
     /// Why it's unavailable, when it is.

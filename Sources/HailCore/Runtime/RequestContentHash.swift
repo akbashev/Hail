@@ -1,4 +1,3 @@
-public import AnyLanguageModel
 import Crypto
 
 #if canImport(FoundationEssentials)
@@ -19,7 +18,7 @@ public enum RequestContentHash {
     /// message in request order.
     public static func chain(
         tools: [ToolDefinition],
-        messages: [Transcript.Entry]
+        messages: [ModelEntry]
     ) -> [String] {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -38,52 +37,8 @@ public enum RequestContentHash {
 
         absorb(tools)
         for message in messages {
-            absorb(withoutLocalIDs(message))
+            absorb(message)
         }
         return digests
     }
-
-    // Transcript/segment UUIDs are local bookkeeping, not prompt content.
-    // Tool invocation IDs are preserved: providers use them to match outputs.
-    private static func withoutLocalIDs(_ entry: Transcript.Entry) -> Transcript.Entry {
-        switch entry {
-        case .instructions(var value):
-            value.id = ""
-            value.segments = value.segments.map(withoutLocalID)
-            return .instructions(value)
-        case .prompt(var value):
-            value.id = ""
-            value.segments = value.segments.map(withoutLocalID)
-            return .prompt(value)
-        case .response(var value):
-            value.id = ""
-            value.segments = value.segments.map(withoutLocalID)
-            return .response(value)
-        case .toolCalls(var value):
-            value.id = ""
-            return .toolCalls(value)
-        case .toolOutput(var value):
-            value.segments = value.segments.map(withoutLocalID)
-            return .toolOutput(value)
-        case .reasoning(var value):
-            value.id = ""
-            value.segments = value.segments.map(withoutLocalID)
-            return .reasoning(value)
-        }
-    }
-
-    private static func withoutLocalID(_ segment: Transcript.Segment) -> Transcript.Segment {
-        switch segment {
-        case .text(var value):
-            value.id = ""
-            return .text(value)
-        case .structure(var value):
-            value.id = ""
-            return .structure(value)
-        case .image(var value):
-            value.id = ""
-            return .image(value)
-        }
-    }
-
 }

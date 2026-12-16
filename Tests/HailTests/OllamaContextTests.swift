@@ -22,7 +22,7 @@ struct OllamaContextTests {
             context: context, transport: transport)
 
         for await _ in endpoint.stream(
-            request: ModelRequest(input: "hi", entries: [.prompt(.init(segments: [.text(.init(content: "hi"))]))]),
+            request: ModelRequest(input: "hi", entries: [.prompt(try Content("hi"))]),
             tools: [], authority: FullAuthority(), generating: String.self, purpose: .generation
         ) {}
 

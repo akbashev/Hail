@@ -58,27 +58,6 @@ public enum ToolOutput: Codable, Sendable, Equatable {
         }
     }
 
-    /// Converts the typed result into the model transcript representation.
-    /// Raw data stays typed in the journal; only providers that cannot carry a
-    /// particular media type receive its explicit textual description.
-    public var transcriptSegments: [Transcript.Segment] {
-        switch self {
-        case .text(let text):
-            return [.text(.init(content: text))]
-
-        case .data(let data):
-            if data.isTextLike {
-                return [.text(.init(content: String(decoding: data.body, as: UTF8.self)))]
-            }
-            if data.normalizedContentType.hasPrefix("image/") {
-                return [
-                    .text(.init(content: textRepresentation)),
-                    .image(.init(data: data.body, mimeType: data.normalizedContentType)),
-                ]
-            }
-            return [.text(.init(content: textRepresentation))]
-        }
-    }
 
     /// The representation accepted by AnyLanguageModel's tool-output
     /// boundary. Text and textual data remain generated content; opaque

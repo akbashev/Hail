@@ -24,7 +24,7 @@ let runtime = try AgentRuntimePlugin(
         definitions[spawn.agentID.role]
     },
     modelSelectionProvider: { _, _ in
-        ModelConfiguration(model: try AgentModel("ollama/qwen3:8b"))
+        NonEmpty<[Model]>(Model(id: try AgentModel("ollama/qwen3:8b"), abilities: [.text]))
     },
     contextCompactor: SlidingWindowCompactor()
 )

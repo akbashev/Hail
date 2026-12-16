@@ -38,15 +38,12 @@ struct ReasoningEffortTests {
         #expect(!capabilities.supports(.xhigh))
     }
 
-    @Test("model configuration carries the host-selected effort")
-    func modelConfigurationCarriesEffort() throws {
-        let configuration = ModelConfiguration(
-            model: try AgentModel("codex/gpt-5.6-luna"),
-            reasoningEffort: .xhigh
-        )
+    @Test("a model carries the host-selected effort")
+    func modelCarriesEffort() throws {
+        let model = Model(id: try AgentModel("codex/gpt-5.6-luna"), abilities: [.text], reasoningEffort: .xhigh)
 
-        #expect(configuration.model.identifier == "codex/gpt-5.6-luna")
-        #expect(configuration.reasoningEffort == .xhigh)
+        #expect(model.id.identifier == "codex/gpt-5.6-luna")
+        #expect(model.reasoningEffort == .xhigh)
     }
 
     @Test("model catalogs use typed provider and model identifiers")

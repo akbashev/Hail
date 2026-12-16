@@ -45,7 +45,7 @@ struct AgentDirectoryTests {
                 AgentSpawnConfig(agentID: agentID, workspaceID: WorkspaceID("project-A"))
             },
             modelSelectionProvider: { _, _ in
-                ModelConfiguration(model: try AgentModel("test/model"))
+                NonEmpty<[Model]>(Model(id: try AgentModel("test/model"), abilities: [.text]))
             }
         )
         let config = try await runtime.spawnConfig(for: agentID)
@@ -63,7 +63,7 @@ struct AgentDirectoryTests {
             workspaceProvider: { _ in AgentWorkspace(rootPath: "/tmp") },
             spawnConfigProvider: { _ in AgentSpawnConfig(agentID: stranger) },
             modelSelectionProvider: { _, _ in
-                ModelConfiguration(model: try AgentModel("test/model"))
+                NonEmpty<[Model]>(Model(id: try AgentModel("test/model"), abilities: [.text]))
             }
         )
         await #expect(throws: AgentRuntimeError.self) {
@@ -98,7 +98,7 @@ struct AgentDirectoryTests {
             authority: { _ in CompositeAuthority.workspaceDefault(root: "/tmp") },
             workspaceProvider: { _ in AgentWorkspace(rootPath: "/tmp") },
             modelSelectionProvider: { _, _ in
-                ModelConfiguration(model: try AgentModel("test/model"))
+                NonEmpty<[Model]>(Model(id: try AgentModel("test/model"), abilities: [.text]))
             }
         )
         let config = AgentSpawnConfig(agentID: agentID)
@@ -125,7 +125,7 @@ struct AgentDirectoryTests {
             authority: { _ in CompositeAuthority.workspaceDefault(root: "/tmp") },
             workspaceProvider: { _ in AgentWorkspace(rootPath: "/tmp") },
             modelSelectionProvider: { _, _ in
-                ModelConfiguration(model: try AgentModel("test/model"))
+                NonEmpty<[Model]>(Model(id: try AgentModel("test/model"), abilities: [.text]))
             }
         )
 
@@ -152,7 +152,7 @@ struct AgentDirectoryTests {
                 authority: { _ in CompositeAuthority.workspaceDefault(root: "/tmp") },
                 workspaceProvider: { _ in AgentWorkspace(rootPath: "/tmp") },
                 modelSelectionProvider: { _, _ in
-                    ModelConfiguration(model: try AgentModel("test/model"))
+                    NonEmpty<[Model]>(Model(id: try AgentModel("test/model"), abilities: [.text]))
                 }
             )
         }

@@ -64,7 +64,7 @@ struct RequestAttemptsTests {
     }
 
     @Test("the final request's context and the session's usage reach the turn")
-    func contextUsageIsReported() async {
+    func contextUsageIsReported() async throws {
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: UsageReportingLanguageModel(),
             modelIdentifier: "test",
@@ -75,7 +75,7 @@ struct RequestAttemptsTests {
         var context: ContextUsage?
         var usage: ModelUsage?
         for await event in endpoint.stream(
-            request: ModelRequest(input: "hi", entries: [.prompt(.init(segments: [.text(.init(content: "hi"))]))]),
+            request: ModelRequest(input: "hi", entries: [.prompt(try Content("hi"))]),
             tools: [], authority: FullAuthority(), generating: String.self, purpose: .generation
         ) {
             if case .contextUsage(let reported) = event { context = reported }
@@ -86,7 +86,7 @@ struct RequestAttemptsTests {
     }
 
     @Test("a provider that doesn't say its window still has what it was sent counted")
-    func contextUsageWithoutAWindow() async {
+    func contextUsageWithoutAWindow() async throws {
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: UsageReportingLanguageModel(),
             modelIdentifier: "test",
@@ -95,7 +95,7 @@ struct RequestAttemptsTests {
         )
         var context: ContextUsage?
         for await event in endpoint.stream(
-            request: ModelRequest(input: "hi", entries: [.prompt(.init(segments: [.text(.init(content: "hi"))]))]),
+            request: ModelRequest(input: "hi", entries: [.prompt(try Content("hi"))]),
             tools: [], authority: FullAuthority(), generating: String.self, purpose: .generation
         ) {
             if case .contextUsage(let reported) = event { context = reported }

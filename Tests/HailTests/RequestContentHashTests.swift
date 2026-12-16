@@ -4,38 +4,33 @@ import Testing
 
 @Suite("Request content hashing")
 struct RequestContentHashTests {
-    private func message(_ content: String) -> Transcript.Entry {
-        .prompt(
-            .init(
-                id: "prompt-\(content)",
-                segments: [.text(.init(id: "text-\(content)", content: content))]
-            )
-        )
+    private func message(_ content: String) throws -> ModelEntry {
+        .prompt(try Content(content))
     }
 
     @Test("identical prefixes produce identical digests")
-    func identicalPrefixesMatch() {
+    func identicalPrefixesMatch() throws {
         let round1 = RequestContentHash.chain(
             tools: [],
-            messages: [message("a"), message("b")]
+            messages: [try message("a"), try message("b")]
         )
         let round2 = RequestContentHash.chain(
             tools: [],
-            messages: [message("a"), message("b"), message("c")]
+            messages: [try message("a"), try message("b"), try message("c")]
         )
 
         #expect(round1 == Array(round2.prefix(round1.count)))
     }
 
     @Test("a changed element diverges the chain from that index on")
-    func changeDivergesFromIndex() {
+    func changeDivergesFromIndex() throws {
         let round1 = RequestContentHash.chain(
             tools: [],
-            messages: [message("a"), message("b"), message("c")]
+            messages: [try message("a"), try message("b"), try message("c")]
         )
         let round2 = RequestContentHash.chain(
             tools: [],
-            messages: [message("a"), message("B"), message("c")]
+            messages: [try message("a"), try message("B"), try message("c")]
         )
 
         #expect(round1[0] == round2[0])
@@ -45,47 +40,41 @@ struct RequestContentHashTests {
     }
 
     @Test("tool schemas are the first chain element")
-    func toolsAreFirstElement() {
+    func toolsAreFirstElement() throws {
         let withTools = RequestContentHash.chain(
             tools: [
                 TestToolDefinition.empty(name: "now", description: "clock")
             ],
-            messages: [message("a")]
+            messages: [try message("a")]
         )
-        let withoutTools = RequestContentHash.chain(tools: [], messages: [message("a")])
+        let withoutTools = RequestContentHash.chain(tools: [], messages: [try message("a")])
 
         #expect(withTools[0] != withoutTools[0])
         #expect(withTools[1] != withoutTools[1])
     }
-    @Test("rebuilt transcript IDs do not change content hashes")
-    func regeneratedIDsDoNotChangeContent() {
-        func entries() -> [Transcript.Entry] {
+    @Test("a request built again hashes the same")
+    func rebuiltRequestsHashTheSame() throws {
+        func entries() throws -> [ModelEntry] {
             [
-                .instructions(.init(segments: [.text(.init(content: "system"))], toolDefinitions: [])),
-                .prompt(.init(segments: [.text(.init(content: "hello"))])),
-                .response(.init(assetIDs: [], segments: [.text(.init(content: "reply"))])),
-                .toolCalls(
-                    .init([
-                        .init(id: "call-1", toolName: "tool", arguments: GeneratedContent(properties: [:]))
-                    ])),
-                .toolOutput(
-                    .init(id: "call-1", toolName: "tool", segments: [.text(.init(content: "result"))])),
+                .instructions(try Content("system")),
+                .prompt(try Content("hello")),
+                .response(try Content("reply")),
+                .toolCalls(ToolCallsEntry(NonEmpty(ToolCall(id: "call-1", name: "tool", arguments: GeneratedContent(properties: [:]))))),
+                .toolOutput(ToolOutputEntry(callID: "call-1", toolName: "tool", content: try Content("result"))),
             ]
         }
         #expect(
-            RequestContentHash.chain(tools: [], messages: entries())
-                == RequestContentHash.chain(tools: [], messages: entries()))
+            RequestContentHash.chain(tools: [], messages: try entries())
+                == RequestContentHash.chain(tools: [], messages: try entries()))
     }
 
     @Test("tool invocation identity remains part of the hash")
     func toolCallIdentityMatters() {
-        func call(_ id: String) -> Transcript.Entry {
-            .toolCalls(
-                .init([.init(id: id, toolName: "tool", arguments: GeneratedContent(properties: [:]))]))
+        func call(_ id: String) -> ModelEntry {
+            .toolCalls(ToolCallsEntry(NonEmpty(ToolCall(id: id, name: "tool", arguments: GeneratedContent(properties: [:])))))
         }
         #expect(
             RequestContentHash.chain(tools: [], messages: [call("one")])
                 != RequestContentHash.chain(tools: [], messages: [call("two")]))
     }
-
 }

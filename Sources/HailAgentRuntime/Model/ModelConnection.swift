@@ -39,6 +39,14 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendabl
         events.yield(.partialUpdated(content))
     }
 
+    distributed func added(_ part: Part, at index: Int) {
+        events.yield(.added(part, at: index))
+    }
+
+    distributed func toolRound(_ round: ToolRound) {
+        events.yield(.toolRound(round))
+    }
+
     distributed func usage(_ usage: ModelUsage) {
         events.yield(.usage(usage))
     }

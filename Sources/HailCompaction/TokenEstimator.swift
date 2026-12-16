@@ -1,4 +1,4 @@
-public import AnyLanguageModel
+import AnyLanguageModel
 public import HailCore
 
 #if canImport(FoundationEssentials)
@@ -27,12 +27,12 @@ public struct TokenEstimator: Sendable {
     /// owned by their Qwen/MLX/llama.cpp endpoint. Absence uses this estimator
     /// only when the host explicitly asks for it; a configured counter failure
     /// propagates.
-    public var exactCount: (@Sendable ([Transcript.Entry], [ToolDefinition]) async throws(AgentRuntimeError) -> Int)?
+    public var exactCount: (@Sendable ([ModelEntry], [ToolDefinition]) async throws(AgentRuntimeError) -> Int)?
 
     public init(
         charactersPerToken: Double = 4.0,
         perMessageOverhead: Int = 4,
-        exactCount: (@Sendable ([Transcript.Entry], [ToolDefinition]) async throws(AgentRuntimeError) -> Int)? = nil
+        exactCount: (@Sendable ([ModelEntry], [ToolDefinition]) async throws(AgentRuntimeError) -> Int)? = nil
     ) {
         self.charactersPerToken = charactersPerToken
         self.perMessageOverhead = perMessageOverhead
@@ -52,7 +52,7 @@ public struct TokenEstimator: Sendable {
             charactersPerToken: charactersPerToken,
             perMessageOverhead: perMessageOverhead,
             exactCount: {
-                (messages: [Transcript.Entry], tools: [ToolDefinition]) async throws(AgentRuntimeError) -> Int in
+                (messages: [ModelEntry], tools: [ToolDefinition]) async throws(AgentRuntimeError) -> Int in
                 do {
                     return try tokenizer.count(messages: messages, tools: tools)
                 } catch is CancellationError {
@@ -68,7 +68,7 @@ public struct TokenEstimator: Sendable {
     /// schemas are included because providers place them in the prompt even
     /// though they are not ordinary chat messages.
     public func estimate(
-        messages: [Transcript.Entry],
+        messages: [ModelEntry],
         tools: [ToolDefinition]
     ) async throws(AgentRuntimeError) -> Int {
         if let exactCount {
@@ -101,19 +101,6 @@ public struct TokenEstimator: Sendable {
             return try JSONEncoder().encode(value).count
         } catch {
             throw .infrastructureFailure("Could not encode the model request for token estimation.")
-        }
-    }
-
-    private func characters(of segments: [Transcript.Segment]) -> Int {
-        segments.reduce(0) { total, segment in
-            switch segment {
-            case .text(let value):
-                return total + value.content.count
-            case .structure(let value):
-                return total + value.content.jsonString.count
-            case .image:
-                return total + 1
-            }
         }
     }
 }

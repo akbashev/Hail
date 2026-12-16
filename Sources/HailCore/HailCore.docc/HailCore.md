@@ -47,7 +47,8 @@ Depend on `HailCore` alone to describe agents, tools and effects without the dis
 - ``ModelEndpointRequest``
 - ``AgentModel``
 - ``AgentModelProvider``
-- ``ModelConfiguration``
+- ``Model``
+- ``Ability``
 - ``ModelCatalog``
 - ``ModelUsage``
 - ``ContextUsage``

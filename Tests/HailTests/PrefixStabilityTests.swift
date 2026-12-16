@@ -9,30 +9,19 @@ import Testing
 struct PrefixStabilityTests {
     private let agentID = AgentID(role: Role("scout"), contextID: .main)
 
-    private func prompt(_ content: String) -> Transcript.Entry {
-        .prompt(
-            .init(
-                id: "prompt-\(content)",
-                segments: [.text(.init(id: "text-\(content)", content: content))]
-            )
-        )
+    private func prompt(_ content: String) throws -> ModelEntry {
+        .prompt(try Content(content))
     }
 
-    private func response(_ content: String) -> Transcript.Entry {
-        .response(
-            .init(
-                id: "response-\(content)",
-                assetIDs: [],
-                segments: [.text(.init(id: "text-\(content)", content: content))]
-            )
-        )
+    private func response(_ content: String) throws -> ModelEntry {
+        .response(try Content(content))
     }
 
     @Test("a call that finished meanwhile arrives in the open turn's input, never as a message of its own")
-    func arrivalsJoinTheInput() {
+    func arrivalsJoinTheInput() throws {
         let call = ToolCall(id: "c1", name: "timer", arguments: GeneratedContent(properties: [:]))
         let request = PreparedRequest(
-            prefix: [prompt("sys")], history: [response("previous")], openTurn: [prompt("current")]
+            prefix: [try prompt("sys")], history: [try response("previous")], openTurn: [try prompt("current")]
         )
         .receiving([Arrival(call: call, output: .text("rang"))])
 
@@ -41,7 +30,7 @@ struct PrefixStabilityTests {
             Issue.record("Expected the request to end with the open turn's input")
             return
         }
-        #expect(input.segments.map(\.description) == ["current", "timer finished meanwhile: rang"])
+        #expect(input.asText == "current\ntimer finished meanwhile: rang")
     }
 
     @Test("a fold changes the prefix and history, and the open turn's input stays last")
@@ -51,11 +40,11 @@ struct PrefixStabilityTests {
         for (id, text) in [(earlier, "earlier"), (TurnID(), "current")] {
             history = try history.applying(
                 .received(
-                    .init(content: GeneratedContent(text), at: Date(timeIntervalSince1970: 1)),
+                    .init(content: try Content(text), at: Date(timeIntervalSince1970: 1)),
                     turn: id))
             if id == earlier {
                 history = try history.applying(
-                    .replied(.init(content: GeneratedContent("done"), at: Date(timeIntervalSince1970: 1))))
+                    .replied(.init(content: try Content("done"), at: Date(timeIntervalSince1970: 1))))
             }
         }
         let folded = try history.applying(
@@ -68,18 +57,18 @@ struct PrefixStabilityTests {
 
         #expect(before.openTurn.count == after.openTurn.count)
         #expect(after.history.isEmpty)
-        guard case .prompt(let last)? = after.entries.last, case .text(let text)? = last.segments.first else {
+        guard case .prompt(let last)? = after.entries.last else {
             Issue.record("Expected the request to end with the open turn's input")
             return
         }
-        #expect(text.content == "current")
+        #expect(last.asText == "current")
     }
 
     private func context(_ history: AgentHistory) throws -> PromptContext {
         PromptContext(
             agentID: agentID,
             definition: AgentDefinition(role: agentID.role, behavior: .init(systemPrompt: "sys")),
-            modelConfiguration: ModelConfiguration(model: try AgentModel("test/fake")),
+            models: NonEmpty<[Model]>(Model(id: try AgentModel("test/fake"), abilities: [.text])),
             history: history,
             contextManifest: ContextManifest(items: [])
         )

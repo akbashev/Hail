@@ -1,4 +1,5 @@
-import AnyLanguageModel
+public import AnyLanguageModel
+public import HailCore
 import HTTPTypes
 
 #if canImport(FoundationEssentials)
@@ -9,26 +10,9 @@ import HTTPTypes
 
 /// Whether a model can be used now, as asking where it runs says; when it can't, why.
 public enum ModelAvailability: Sendable {
-    /// It can be used, and this is what checking it learned about it.
-    case available(ModelDetails)
+    /// It can be used, and this is what checking it learned about it, as where it runs says.
+    case available(ModelCapabilities)
     case unavailable(ModelUnavailability)
-}
-
-/// What checking a model learned about it, as where it runs says.
-public struct ModelDetails: Sendable, Hashable {
-    /// The most tokens the model takes at once, when where it runs says: none when it doesn't.
-    ///
-    /// Ollama says the most its model was made for, which a server of your own gives it only as
-    /// much memory for as it's told, so how much of it to use is the caller's choice.
-    public let contextSize: Int?
-    /// The most tokens one of its answers may take, thinking included, when where it runs says:
-    /// none when it doesn't.
-    public let answerSize: Int?
-
-    public init(contextSize: Int? = nil, answerSize: Int? = nil) {
-        self.contextSize = contextSize
-        self.answerSize = answerSize
-    }
 }
 
 /// Why a model can't be used now.
@@ -113,4 +97,34 @@ extension ModelUnavailability {
             self.init(kind: .providerError, underlyingError: error)
         }
     }
+}
+
+extension ModelCapabilitiesProvider {
+    /// What `access` reports of each model, as checking it learns: asked once a model, then kept.
+    ///
+    /// - Throws: ``ModelUnavailability``, for a model that can't be used now.
+    public static func reported(
+        by access: ModelAccess, transport: any HTTPTransport = makeDefaultTransport()
+    ) -> Self {
+        let reports = ModelReports()
+        return Self { model in
+            if let known = await reports[model] { return known }
+            switch try await access.checkAvailability(of: model.id.rawValue, transport: transport) {
+            case .available(let capabilities):
+                await reports.keep(capabilities, for: model)
+                return capabilities
+            case .unavailable(let unavailability):
+                throw unavailability
+            }
+        }
+    }
+}
+
+/// What's been reported of each model, kept.
+private actor ModelReports {
+    private var known: [AgentModel: ModelCapabilities] = [:]
+
+    subscript(model: AgentModel) -> ModelCapabilities? { known[model] }
+
+    func keep(_ capabilities: ModelCapabilities, for model: AgentModel) { known[model] = capabilities }
 }

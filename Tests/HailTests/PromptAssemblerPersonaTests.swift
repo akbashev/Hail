@@ -5,9 +5,7 @@ import Testing
 
 @Suite("Prompt assembly persona")
 struct PromptAssemblyPersonaTests {
-    private let testModelConfiguration = ModelConfiguration(
-        model: try! AgentModel("test/model")
-    )
+    private let testModels = NonEmpty<[Model]>(Model(id: try! AgentModel("test/model"), abilities: [.text]))
 
     private func definition(
         role: String = "conversation",
@@ -23,43 +21,34 @@ struct PromptAssemblyPersonaTests {
         )
     }
 
-    private func text(in entry: Transcript.Entry) -> String {
-        let segments: [Transcript.Segment]
+    private func text(in entry: ModelEntry) -> String {
         switch entry {
-        case .instructions(let value): segments = value.segments
-        case .prompt(let value): segments = value.segments
-        case .response(let value): segments = value.segments
-        case .toolOutput(let value): segments = value.segments
-        case .toolCalls, .reasoning: return ""
+        case .instructions(let content), .prompt(let content), .response(let content): content.asText
+        case .toolOutput(let output): output.content?.asText ?? ""
+        case .reasoning(let reasoning): reasoning.content?.asText ?? ""
+        case .toolCalls: ""
         }
-        return segments.map { segment in
-            switch segment {
-            case .text(let value): return value.content
-            case .structure(let value): return value.content.jsonString
-            case .image: return "[image]"
-            }
-        }.joined(separator: "\n")
     }
 
-    private func input(_ text: String) -> AgentHistory.Input {
-        AgentHistory.Input(content: GeneratedContent(text), at: Date(timeIntervalSince1970: 0))
+    private func input(_ text: String) throws -> AgentHistory.Input {
+        AgentHistory.Input(content: try Content(text), at: Date(timeIntervalSince1970: 0))
     }
 
     private func context(_ events: [AgentHistory.Event]) throws -> PromptContext {
         PromptContext(
             agentID: AgentID(role: Role("conversation"), contextID: .chat),
             definition: try definition(),
-            modelConfiguration: testModelConfiguration,
+            models: testModels,
             history: try events.reduce(AgentHistory()) { try $0.applying($1) },
             contextManifest: ContextManifest(items: [])
         )
     }
 
-    private func received(_ text: String) -> AgentHistory.Event {
-        .received(input(text), turn: TurnID())
+    private func received(_ text: String) throws -> AgentHistory.Event {
+        .received(try input(text), turn: TurnID())
     }
 
-    private func replied(_ content: GeneratedContent) -> AgentHistory.Event {
+    private func replied(_ content: Content) -> AgentHistory.Event {
         .replied(.init(content: content, at: Date()))
     }
 
@@ -77,21 +66,20 @@ struct PromptAssemblyPersonaTests {
     @Test("a structured answer stays structured for later turns")
     func structuredAnswerIsPreserved() throws {
         let request = assembleStandardPrompt(
-            try context([received("answer?"), replied(GeneratedContent(properties: ["answer": 42]))]))
+            try context([try received("answer?"), replied(Content(.structured(GeneratedContent(properties: ["answer": 42]))))]))
 
-        guard case .response(let response) = request.history.last,
-            case .structure(let structure) = response.segments.first
+        guard case .response(let response) = request.history.last, case .structured(let value) = response.parts.first
         else {
-            Issue.record("Expected a structured transcript response")
+            Issue.record("Expected a structured response")
             return
         }
-        #expect(structure.content.jsonString == #"{"answer":42}"#)
+        #expect(value.jsonString == #"{"answer":42}"#)
     }
 
     @Test("an earlier turn shows what was said and answered, not its work")
     func earlierTurnIsSaidAndAnswered() throws {
         let request = assembleStandardPrompt(
-            try context([received("weather?")] + work + [replied(GeneratedContent("sunny"))]))
+            try context([try received("weather?")] + work + [replied(try Content("sunny"))]))
 
         #expect(request.history.map(text(in:)) == ["weather?", "sunny"])
     }
@@ -109,8 +97,8 @@ struct PromptAssemblyPersonaTests {
         // The same call ID twice, as a model may reuse one: the place decides, not the ID.
         let request = assembleStandardPrompt(
             try context(
-                [received("weather?")] + landing("1", "checked") + landing("1", "checked again") + [
-                    replied(GeneratedContent("done"))
+                [try received("weather?")] + landing("1", "checked") + landing("1", "checked again") + [
+                    replied(try Content("done"))
                 ]))
 
         #expect(request.history.map(text(in:)) == ["weather?", "", "checked again\n→ weather", "done"])
@@ -121,7 +109,7 @@ struct PromptAssemblyPersonaTests {
         let weather = ToolPageAddress(rawValue: "weather")
         let request = assembleStandardPrompt(
             try context([
-                received("weather?"),
+                try received("weather?"),
                 .called(
                     ToolCall(id: "1", name: "getWeather", arguments: GeneratedContent(properties: [:])), at: Date()),
                 .resulted(
@@ -131,7 +119,7 @@ struct PromptAssemblyPersonaTests {
                 .resulted(
                     ToolResult(toolCallID: "2", name: "remember", output: .text("noted"), ended: [weather]), at: Date()
                 ),
-                replied(GeneratedContent("done")),
+                replied(try Content("done")),
             ]))
 
         #expect(request.history.map(text(in:)) == ["weather?", "done"])
@@ -140,7 +128,7 @@ struct PromptAssemblyPersonaTests {
     @Test("the open turn is whole and last")
     func openTurnIsWhole() throws {
         let request = assembleStandardPrompt(
-            try context([received("hi"), replied(GeneratedContent("hello")), received("weather?")] + work))
+            try context([try received("hi"), replied(try Content("hello")), try received("weather?")] + work))
 
         #expect(request.history.count == 2)
         guard case .prompt = request.openTurn[0],
@@ -157,7 +145,7 @@ struct PromptAssemblyPersonaTests {
     func failedTurnHasNoAnswer() throws {
         let request = assembleStandardPrompt(
             try context(
-                [received("weather?")] + work + [.failed(.init(error: .contextLengthExceeded, at: Date()))]))
+                [try received("weather?")] + work + [.failed(.init(error: .contextLengthExceeded, at: Date()))]))
 
         #expect(request.history.map(text(in:)) == ["weather?"])
         #expect(request.openTurn.isEmpty)
@@ -175,7 +163,7 @@ struct PromptAssemblyPersonaTests {
                     instructions: "You are calm, direct, and deeply curious about alien life."
                 )
             ),
-            modelConfiguration: testModelConfiguration,
+            models: testModels,
             history: AgentHistory(),
             contextManifest: ContextManifest(items: [])
         )
@@ -210,7 +198,7 @@ struct PromptAssemblyPersonaTests {
         let context = PromptContext(
             agentID: AgentID(role: Role("coder"), contextID: AgentContextID("build")),
             definition: try definition(role: "coder"),
-            modelConfiguration: testModelConfiguration,
+            models: testModels,
             history: AgentHistory(),
             contextManifest: ContextManifest(items: []),
             instructions: PromptAssemblyInstructions(

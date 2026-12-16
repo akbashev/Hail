@@ -153,6 +153,15 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendabl
     /// The reply so far, whole: each one replaces the one before.
     case partialUpdated(GeneratedContent)
 
+    /// A piece that adds to the reply, such as the next piece of its audio: it comes after the
+    /// pieces before it at `at`, the part of the reply it belongs to, and replaces nothing.
+    case added(Part, at: Int)
+
+    /// A round of tool calls the model made in the request, as far as the calls themselves don't
+    /// say it: what it reasoned to make them, and its provider's state. Given back to it with the
+    /// calls if its turn asks it again.
+    case toolRound(ToolRound)
+
     /// Token consumption for the request, when the endpoint can report it.
     case usage(ModelUsage)
 
@@ -231,7 +240,7 @@ public typealias ModelReasoningPolicy =
 public enum TokenCounting: Sendable {
     case unavailable
     case available(
-        @Sendable (_ entries: [Transcript.Entry], _ tools: [ToolDefinition])
+        @Sendable (_ entries: [ModelEntry], _ tools: [ToolDefinition])
             async throws(AgentRuntimeError) -> Int
     )
 }
@@ -242,7 +251,7 @@ public enum TokenCounting: Sendable {
 /// of becoming another endpoint protocol.
 public struct ModelRequest<Input: Sendable>: Sendable {
     public let input: Input
-    public let entries: [Transcript.Entry]
+    public let entries: [ModelEntry]
     public let reasoning: ModelReasoningOverride
     /// The most tool calls the request may still make, when its caller counts them: the caller's
     /// count is what stops it, so a provider's own limit on rounds is set past it.
@@ -250,7 +259,7 @@ public struct ModelRequest<Input: Sendable>: Sendable {
 
     public init(
         input: Input,
-        entries: [Transcript.Entry],
+        entries: [ModelEntry],
         reasoning: ModelReasoningOverride = .providerDefault,
         toolCallsLeft: Int? = nil
     ) {
@@ -271,6 +280,7 @@ public protocol ModelEndpoint: Sendable {
 
     /// Exact request-counting capability for this endpoint.
     var tokenCounting: TokenCounting { get }
+
 
     /// Streams one model turn with an explicitly declared generated value.
     /// The provider owns the transport and decoding details; Hail only sees

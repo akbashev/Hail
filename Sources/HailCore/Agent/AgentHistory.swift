@@ -173,10 +173,10 @@ extension AgentHistory {
         /// What whoever gave it calls it, when they named it: given again under the same id, it's
         /// the same input, and isn't answered twice.
         public let id: InputID?
-        public let content: GeneratedContent
+        public let content: Content
         public let at: Date
 
-        public init(id: InputID? = nil, content: GeneratedContent, at: Date) {
+        public init(id: InputID? = nil, content: Content, at: Date) {
             self.id = id
             self.content = content
             self.at = at
@@ -185,10 +185,10 @@ extension AgentHistory {
 
     /// The agent's answer, which closes its turn.
     public struct Reply: Codable, Sendable, Equatable {
-        public let content: GeneratedContent
+        public let content: Content
         public let at: Date
 
-        public init(content: GeneratedContent, at: Date) {
+        public init(content: Content, at: Date) {
             self.content = content
             self.at = at
         }

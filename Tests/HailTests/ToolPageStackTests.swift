@@ -190,7 +190,7 @@ struct PageStackTests {
     func historyKnowsThePages() async throws {
         var session = session(Places())
         var events: [AgentHistory.Event] = [
-            .received(AgentHistory.Input(content: GeneratedContent("go"), at: Date()), turn: TurnID())
+            .received(AgentHistory.Input(content: try Content("go"), at: Date()), turn: TurnID())
         ]
         for (id, name) in [("1", "edit"), ("2", "save"), ("3", "explain"), ("4", "save")] {
             let execution = try await call(&session, id, name)
@@ -207,7 +207,7 @@ struct PageStackTests {
         #expect(started.schemas().map(\.name) == session.schemas().map(\.name))
 
         // Folded into a summary, they're still open.
-        let folded = try history.applying(.replied(.init(content: GeneratedContent("on it"), at: Date())))
+        let folded = try history.applying(.replied(.init(content: try Content("on it"), at: Date())))
         let turn = try #require(folded.closed.last?.id)
         let compacted = try folded.folding(through: .after(turn), kept: .all)
             .summarized(by: .unwritten)

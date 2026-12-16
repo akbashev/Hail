@@ -9,9 +9,9 @@ struct AgentHistoryReplayTests {
     private let agentID = AgentID(role: Role("coder"), contextID: AgentContextID("T-1"))
     private let call = ToolCall(id: "call-1", name: "read_file", arguments: GeneratedContent(properties: [:]))
 
-    private func input(_ text: String, at seconds: TimeInterval = 0) -> AgentHistory.Input {
+    private func input(_ text: String, at seconds: TimeInterval = 0) throws -> AgentHistory.Input {
         AgentHistory.Input(
-            content: GeneratedContent(text), at: Date(timeIntervalSince1970: seconds))
+            content: try Content(text), at: Date(timeIntervalSince1970: seconds))
     }
 
     private func replay(_ events: [AgentHistory.Event]) throws -> AgentState {
@@ -31,10 +31,10 @@ struct AgentHistoryReplayTests {
         let resultedAt = Date(timeIntervalSince1970: 1_042)
         let result = ToolResult(toolCallID: "call-1", name: "read_file", output: .text("contents"))
         let events: [AgentHistory.Event] = [
-            .received(input("read it"), turn: TurnID("t1")),
+            .received(try input("read it"), turn: TurnID("t1")),
             .called(call, at: calledAt),
             .resulted(result, at: resultedAt),
-            .replied(.init(content: GeneratedContent("done"), at: resultedAt)),
+            .replied(.init(content: try Content("done"), at: resultedAt)),
         ]
 
         let once = try replay(events)
@@ -45,9 +45,9 @@ struct AgentHistoryReplayTests {
 
     @Test("a turn opens only when none is open")
     func oneOpenTurn() throws {
-        let state = try replay([.received(input("one"), turn: TurnID("t1"))])
+        let state = try replay([.received(try input("one"), turn: TurnID("t1"))])
         #expect(throws: AgentHistory.InvalidEvent.turnStillOpen(TurnID("t1"))) {
-            try state.applying(.history(.received(input("two"), turn: TurnID("t2"))))
+            try state.applying(.history(.received(try input("two"), turn: TurnID("t2"))))
         }
     }
 
@@ -57,7 +57,7 @@ struct AgentHistoryReplayTests {
             try replay([.called(call, at: Date())])
         }
         #expect(throws: AgentHistory.InvalidEvent.noOpenTurn) {
-            try replay([.replied(.init(content: GeneratedContent("hi"), at: Date()))])
+            try replay([.replied(.init(content: try Content("hi"), at: Date()))])
         }
     }
 
@@ -75,10 +75,10 @@ struct AgentHistoryReplayTests {
     @Test("the journal keeps every turn the agent's working history folds away")
     func theJournalKeepsFoldedTurns() throws {
         let events: [AgentHistory.Event] = [
-            .received(input("one"), turn: TurnID("t1")),
-            .replied(.init(content: GeneratedContent("first"), at: Date(timeIntervalSince1970: 1))),
-            .received(input("two", at: 2), turn: TurnID("t2")),
-            .replied(.init(content: GeneratedContent("second"), at: Date(timeIntervalSince1970: 3))),
+            .received(try input("one"), turn: TurnID("t1")),
+            .replied(.init(content: try Content("first"), at: Date(timeIntervalSince1970: 1))),
+            .received(try input("two", at: 2), turn: TurnID("t2")),
+            .replied(.init(content: try Content("second"), at: Date(timeIntervalSince1970: 3))),
             .compacted(
                 .init(context: GeneratedContent("s"), report: GeneratedContent("s")),
                 through: .after(TurnID("t1")), kept: .all),
@@ -87,13 +87,13 @@ struct AgentHistoryReplayTests {
         #expect(try replay(events).history.closed.map(\.id) == [TurnID("t2")])
         let journal = try AgentHistory(journal: events.map(AgentEvent.history) + [request("r1")])
         #expect(journal.closed.map(\.id) == [TurnID("t1"), TurnID("t2")])
-        #expect(journal.closed.first?.input == input("one"))
+        #expect(try journal.closed.first?.input == input("one"))
         #expect(journal.earlier == nil)
     }
 
     @Test("the runtime state follows what's open and running")
     func runtimeStateIsDerived() throws {
-        var state = try replay([.received(input("go"), turn: TurnID("t1"))])
+        var state = try replay([.received(try input("go"), turn: TurnID("t1"))])
         #expect(state.runtimeState == .generating)
         try state.apply(request("r1"))
         #expect(state.runtimeState == .generating)
@@ -111,7 +111,7 @@ struct AgentHistoryReplayTests {
     @Test("a turn still open after replay is the one a crash interrupted, kept for the agent to finish")
     func crashedTurnStaysOpen() throws {
         var state = try replay([
-            .received(input("inspect this"), turn: TurnID("turn-crashed")),
+            .received(try input("inspect this"), turn: TurnID("turn-crashed")),
             .called(call, at: Date(timeIntervalSince1970: 3_000)),
         ])
         try state.apply(request("request-crashed"))
@@ -126,7 +126,7 @@ struct AgentHistoryReplayTests {
     @Test("an interrupted turn the host doesn't resume is closed as interrupted")
     func interruptedTurnCloses() throws {
         let state = try replay([
-            .received(input("go"), turn: TurnID("t1")),
+            .received(try input("go"), turn: TurnID("t1")),
             .interrupted(at: Date(timeIntervalSince1970: 5)),
         ])
         #expect(state.history.open == nil)
@@ -137,9 +137,9 @@ struct AgentHistoryReplayTests {
     @Test("a compaction folds the turns it covers, keeping the inputs it names")
     func compactionFoldsTurns() throws {
         let state = try replay([
-            .received(input("one"), turn: TurnID("t1")), .replied(.init(content: GeneratedContent("1"), at: Date())),
-            .received(input("two"), turn: TurnID("t2")), .replied(.init(content: GeneratedContent("2"), at: Date())),
-            .received(input("three"), turn: TurnID("t3")),
+            .received(try input("one"), turn: TurnID("t1")), .replied(.init(content: try Content("1"), at: Date())),
+            .received(try input("two"), turn: TurnID("t2")), .replied(.init(content: try Content("2"), at: Date())),
+            .received(try input("three"), turn: TurnID("t3")),
             .compacted(
                 .init(context: GeneratedContent("so far"), report: GeneratedContent("so far")),
                 through: .after(TurnID("t2")),
@@ -154,13 +154,13 @@ struct AgentHistoryReplayTests {
     @Test("folding the open turn takes its work and keeps its input")
     func foldingTheOpenTurn() throws {
         let state = try replay([
-            .received(input("build it"), turn: TurnID("t1")),
+            .received(try input("build it"), turn: TurnID("t1")),
             .called(call, at: Date()),
             .compacted(
                 .init(context: GeneratedContent("s"), report: GeneratedContent("s")), through: .after(TurnID("t1")),
                 kept: .all),
         ])
-        #expect(state.history.open?.input == input("build it"))
+        #expect(try state.history.open?.input == input("build it"))
         #expect(state.history.open?.steps.isEmpty == true)
         #expect(state.history.earlier?.kept.isEmpty == true)
     }

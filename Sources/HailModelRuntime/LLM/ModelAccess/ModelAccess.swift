@@ -1,4 +1,5 @@
 public import AnyLanguageModel
+import HailCore
 import HTTPTypes
 
 #if canImport(FoundationEssentials)
@@ -152,7 +153,7 @@ extension ModelAccess {
     }
 
     /// What checking `model` learns about it, or why it can't be used.
-    private func details(of model: String, transport: any HTTPTransport) async throws -> ModelDetails {
+    private func details(of model: String, transport: any HTTPTransport) async throws -> ModelCapabilities {
         switch self {
         case .ollama(let baseURL, let apiKey):
             // A key is checked by the account Ollama's cloud answers for it; without one, no account
@@ -172,7 +173,7 @@ extension ModelAccess {
                         method: .post, url: baseURL.appendingPathComponent("api/show"),
                         headerFields: Self.bearer(apiKey)),
                     body: try JSONEncoder().encode(["model": model]))
-                return ModelDetails(contextSize: shown.contextLength)
+                return try ModelCapabilities(contextSize: shown.contextLength, abilities: shown.abilities)
             } catch {
                 throw try ModelUnavailability(asking: error, keyGiven: apiKey != nil, missingModel: true)
             }
@@ -182,7 +183,7 @@ extension ModelAccess {
             guard try await availableModels(transport: transport).contains(model) else {
                 throw ModelUnavailability(kind: .modelNotFound)
             }
-            return ModelDetails()
+            return .unknown
         case .anthropic(let apiKey):
             do {
                 let found: AnthropicModelPage.Model = try await transport.answer(
@@ -191,7 +192,7 @@ extension ModelAccess {
                         url: AnthropicLanguageModel.defaultBaseURL.appendingPathComponent("v1/models")
                             .appendingPathComponent(model),
                         headerFields: Self.anthropicHeaders(apiKey)))
-                return ModelDetails(contextSize: found.maxInputTokens, answerSize: found.maxTokens)
+                return try ModelCapabilities(contextSize: found.maxInputTokens, answerSize: found.maxTokens)
             } catch {
                 throw try ModelUnavailability(asking: error, keyGiven: !apiKey.isEmpty, missingModel: true)
             }
@@ -201,7 +202,7 @@ extension ModelAccess {
                     HTTPRequest(
                         method: .get, url: Self.geminiModels.appendingPathComponent(model),
                         headerFields: Self.geminiHeaders(apiKey)))
-                return ModelDetails(contextSize: found.inputTokenLimit, answerSize: found.outputTokenLimit)
+                return try ModelCapabilities(contextSize: found.inputTokenLimit, answerSize: found.outputTokenLimit)
             } catch {
                 throw try ModelUnavailability(
                     asking: error, keyGiven: !apiKey.isEmpty, missingModel: true, refusesKey: Self.geminiRefusesKey)
@@ -211,7 +212,7 @@ extension ModelAccess {
                 let system = FoundationModels.SystemLanguageModel.default
                 switch system.availability {
                 case .available:
-                    return ModelDetails(contextSize: system.contextSize)
+                    return try ModelCapabilities(contextSize: system.contextSize)
                 case .unavailable(let reason):
                     throw ModelUnavailability(kind: Self.kind(of: reason))
                 }
@@ -223,7 +224,7 @@ extension ModelAccess {
                 guard FileManager.default.fileExists(atPath: modelPath) else {
                     throw ModelUnavailability(kind: .modelNotFound)
                 }
-                return ModelDetails()
+                return .unknown
         #endif
         }
     }
@@ -292,10 +293,28 @@ private struct ModelNames: Decodable {
 /// The answer to Ollama's `api/me`: the account a key is for. Only that it answers is read.
 private struct OllamaAccount: Decodable {}
 
-/// The answer to Ollama's `api/show`: what's read of it is the model's context length.
+/// The answer to Ollama's `api/show`: what's read of it is the model's context length, and what it
+/// can do.
 private struct OllamaShownModel: Decodable {
     /// The model's metadata, its keys named by its architecture: `llama.context_length`.
     let modelInfo: [String: JSONValue]?
+    /// What the model does, as Ollama names it: `completion`, `tools`, `thinking`, `vision`, `audio`.
+    let capabilities: [String]?
+
+    /// What it can do, as its capabilities say: text for `completion`, see for `vision`, hear for
+    /// `audio`. Unknown when Ollama doesn't say.
+    var abilities: Set<Ability>? {
+        capabilities.map { named in
+            Set(named.compactMap { name in
+                switch name {
+                case "completion": .text
+                case "vision": .see
+                case "audio": .hear
+                default: nil
+                }
+            })
+        }
+    }
 
     /// The most tokens the model was made for, as its architecture's `context_length` says.
     var contextLength: Int? {
@@ -304,6 +323,7 @@ private struct OllamaShownModel: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case modelInfo = "model_info"
+        case capabilities
     }
 }
 

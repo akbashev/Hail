@@ -8,27 +8,25 @@ import Testing
 @Suite("Model transport failures")
 struct ModelTransportFailureTests {
     @Test("a failed request is retried with the same transcript")
-    func retriesRequest() async {
+    func retriesRequest() async throws {
         let recorder = RequestRecorder()
         let model = FailingLanguageModel(recorder: recorder, failure: .timeoutOnce)
-        let entries: [Transcript.Entry] = [
-            .prompt(.init(segments: [.text(.init(content: "weather"))])),
-            .toolCalls(
-                .init([
-                    .init(id: "call-1", toolName: "weather", arguments: GeneratedContent(properties: [:]))
-                ])),
-            .toolOutput(
-                .init(id: "call-1", toolName: "weather", segments: [.text(.init(content: "7 degrees"))])),
-            .response(.init(assetIDs: [], segments: [.text(.init(content: "It's 7 degrees."))])),
-            .prompt(.init(segments: [.text(.init(content: "and tomorrow?"))])),
+        let entries: [ModelEntry] = [
+            .prompt(try Content("weather")),
+            .toolCalls(ToolCallsEntry(NonEmpty(ToolCall(id: "call-1", name: "weather", arguments: GeneratedContent(properties: [:]))))),
+            .toolOutput(ToolOutputEntry(callID: "call-1", toolName: "weather", content: try Content("7 degrees"))),
+            .response(try Content("It's 7 degrees.")),
+            .prompt(try Content("and tomorrow?")),
         ]
-        let events = await collect(model, entries: entries)
+        let events = try await collect(model, entries: entries)
         let requests = await recorder.requests
         #expect(requests.count == 2)
-        #expect(requests.first.map { Array($0.prefix(entries.count - 1)) } == Array(entries.dropLast()))
+        // The whole transcript, each time the same.
         #expect(
-            RequestContentHash.chain(tools: [], messages: requests[0])
-                == RequestContentHash.chain(tools: [], messages: requests[1]))
+            requests.first.map { texts($0) } == [
+                "weather", "call-1 weather", "7 degrees", "It's 7 degrees.", "and tomorrow?",
+            ])
+        #expect(texts(requests[0]) == texts(requests[1]))
         guard case .generated("done") = events.last else {
             Issue.record("Expected the generated value last")
             return
@@ -41,9 +39,9 @@ struct ModelTransportFailureTests {
     }
 
     @Test("transport retry is bounded")
-    func failureStopsAfterOneRetry() async {
+    func failureStopsAfterOneRetry() async throws {
         let recorder = RequestRecorder()
-        let events = await collect(FailingLanguageModel(recorder: recorder, failure: .timeoutAlways))
+        let events = try await collect(FailingLanguageModel(recorder: recorder, failure: .timeoutAlways))
         #expect(await recorder.requests.count == 2)
         guard case .failed(.requestFailed) = events.last else {
             Issue.record("Expected a terminal request failure")
@@ -52,9 +50,9 @@ struct ModelTransportFailureTests {
     }
 
     @Test("partial output prevents automatic replay")
-    func partialOutputIsNotReplayed() async {
+    func partialOutputIsNotReplayed() async throws {
         let recorder = RequestRecorder()
-        let events = await collect(FailingLanguageModel(recorder: recorder, failure: .afterPartial))
+        let events = try await collect(FailingLanguageModel(recorder: recorder, failure: .afterPartial))
         #expect(await recorder.requests.count == 1)
         #expect(
             events.filter {
@@ -68,10 +66,10 @@ struct ModelTransportFailureTests {
     }
 
     @Test("cancellation and decoding errors do not retry")
-    func terminalErrorsDoNotRetry() async {
+    func terminalErrorsDoNotRetry() async throws {
         for failure in [Failure.cancelled, .decoding] {
             let recorder = RequestRecorder()
-            let events = await collect(FailingLanguageModel(recorder: recorder, failure: failure))
+            let events = try await collect(FailingLanguageModel(recorder: recorder, failure: failure))
             #expect(await recorder.requests.count == 1)
             switch (failure, events.last) {
             case (.cancelled, .failed(.cancelled)), (.decoding, .failed(.decodingError("bad output"))): break
@@ -81,9 +79,9 @@ struct ModelTransportFailureTests {
     }
 
     @Test("observed tool calls prevent replay even before a snapshot")
-    func toolCallsAreNotReplayed() async {
+    func toolCallsAreNotReplayed() async throws {
         let recorder = RequestRecorder()
-        let events = await collect(FailingLanguageModel(recorder: recorder, failure: .afterToolCall))
+        let events = try await collect(FailingLanguageModel(recorder: recorder, failure: .afterToolCall))
         #expect(await recorder.requests.count == 1)
         guard case .failed(.requestFailed) = events.last else {
             Issue.record("Expected failure after observing tool calls")
@@ -92,10 +90,10 @@ struct ModelTransportFailureTests {
     }
 
     @Test("a busy provider is asked again after the wait it asks for")
-    func busyProviderIsWaitedFor() async {
+    func busyProviderIsWaitedFor() async throws {
         let recorder = RequestRecorder()
         let busy = HTTPResponse(status: 429, headerFields: [.retryAfter: "0"])
-        let events = await collect(
+        let events = try await collect(
             FailingLanguageModel(recorder: recorder, failure: .http(busy, body: "slow down", times: 2)))
         #expect(await recorder.requests.count == 3)
         guard case .generated("done") = events.last else {
@@ -105,10 +103,10 @@ struct ModelTransportFailureTests {
     }
 
     @Test("a provider that stays busy is waited for a few times")
-    func busyProviderStopsBeingWaitedFor() async {
+    func busyProviderStopsBeingWaitedFor() async throws {
         let recorder = RequestRecorder()
         let overloaded = HTTPResponse(status: 529, headerFields: [.retryAfter: "0"])
-        let events = await collect(
+        let events = try await collect(
             FailingLanguageModel(recorder: recorder, failure: .http(overloaded, body: "overloaded", times: .max)))
         #expect(await recorder.requests.count == 4)
         #expect(events.last.map(isFailure(.unavailable)) == true)
@@ -117,33 +115,33 @@ struct ModelTransportFailureTests {
     @Test(
         "a provider asking for a longer wait than is waited for fails at once",
         arguments: ["3600", "Fri, 01 Jan 2100 00:00:00 GMT"])
-    func longWaitFails(retryAfter: String) async {
+    func longWaitFails(retryAfter: String) async throws {
         let recorder = RequestRecorder()
         let busy = HTTPResponse(status: 429, headerFields: [.retryAfter: retryAfter])
-        let events = await collect(
+        let events = try await collect(
             FailingLanguageModel(recorder: recorder, failure: .http(busy, body: "", times: .max)))
         #expect(await recorder.requests.count == 1)
         #expect(events.last.map(isFailure(.rateLimit)) == true)
     }
 
     @Test("a request longer than the context is told by the provider's own words")
-    func contextExceededIsReadInTheProvidersWords() async {
+    func contextExceededIsReadInTheProvidersWords() async throws {
         let response = HTTPResponse(status: .badRequest)
         let body = #"{"error":{"code":400,"type":"exceed_context_size_error","n_prompt_tokens":3011,"n_ctx":256}}"#
-        let ollama = await collect(
+        let ollama = try await collect(
             FailingLanguageModel(recorder: RequestRecorder(), failure: .http(response, body: body, times: .max)),
             failures: .ollama)
         #expect(ollama.last.map(isFailure(.contextLengthExceeded)) == true)
-        let anthropic = await collect(
+        let anthropic = try await collect(
             FailingLanguageModel(recorder: RequestRecorder(), failure: .http(response, body: body, times: .max)),
             failures: .anthropic)
         #expect(anthropic.last.map(isFailure(.requestFailed("HTTP 400: \(body)"))) == true)
     }
 
     @Test("a request the provider refuses to authorize is not asked again")
-    func unauthorizedIsNotRetried() async {
+    func unauthorizedIsNotRetried() async throws {
         let recorder = RequestRecorder()
-        let events = await collect(
+        let events = try await collect(
             FailingLanguageModel(
                 recorder: recorder, failure: .http(HTTPResponse(status: .unauthorized), body: "", times: .max)))
         #expect(await recorder.requests.count == 1)
@@ -159,14 +157,14 @@ struct ModelTransportFailureTests {
 
     private func collect(
         _ model: FailingLanguageModel,
-        entries: [Transcript.Entry] = [.prompt(.init(segments: [.text(.init(content: "hello"))]))],
+        entries: [ModelEntry]? = nil,
         failures: ProviderFailures = .swiftErrors
-    ) async -> [ModelEvent<String>] {
+    ) async throws -> [ModelEvent<String>] {
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: model, modelIdentifier: "test", temperature: 0, failures: failures)
         var events: [ModelEvent<String>] = []
         for await event in endpoint.stream(
-            request: ModelRequest(input: "input", entries: entries),
+            request: ModelRequest(input: "input", entries: try entries ?? [.prompt(Content("hello"))]),
             tools: [], authority: FullAuthority(), generating: String.self, purpose: .generation
         ) {
             events.append(event)
@@ -186,6 +184,20 @@ private enum Failure: Sendable {
     case timeoutOnce, timeoutAlways, afterPartial, cancelled, decoding, afterToolCall
     /// The provider answers with this error the first `times` requests.
     case http(HTTPResponse, body: String, times: Int)
+}
+
+/// What each of a transcript's entries says, as text.
+private func texts(_ entries: [Transcript.Entry]) -> [String] {
+    entries.map { entry in
+        switch entry {
+        case .instructions(let value): value.segments.map(\.description).joined()
+        case .prompt(let value): value.segments.map(\.description).joined()
+        case .response(let value): value.segments.map(\.description).joined()
+        case .toolCalls(let calls): calls.map { "\($0.id) \($0.toolName)" }.joined(separator: ",")
+        case .toolOutput(let output): output.segments.map(\.description).joined()
+        case .reasoning(let value): value.segments.map(\.description).joined()
+        }
+    }
 }
 
 private actor RequestRecorder {

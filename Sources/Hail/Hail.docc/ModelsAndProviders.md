@@ -14,19 +14,24 @@ An ``AgentModel`` names a model where it runs, such as `ollama/qwen3:8b`; its
 
 ### Configuration
 
-Hail reads no provider settings from the environment. Keys, base URLs and context windows are the
-host's, given in ``ModelRouterConfiguration``:
+Hail reads no provider settings from the environment. Keys, base URLs and what's known about each
+model are the host's, given in ``ModelRouterConfiguration``:
 
 ```swift
+let ollama = URL(string: "http://localhost:11434")!
 let router = try ModelRouterConfiguration(
     temperature: 0.7,
-    baseURLs: [.ollama: URL(string: "http://localhost:11434")!],
-    modelContextWindows: [try AgentModel("ollama/qwen3:8b"): 32_768]
+    baseURLs: [.ollama: ollama],
+    capabilities: .stated([try AgentModel("ollama/qwen3:8b"): try ModelCapabilities(contextSize: 40_960)])
+        .filled(from: .reported(by: .ollama(baseURL: ollama, apiKey: nil)))
 )
 ```
 
-Reasoning is configured per model: ``ModelReasoningCapabilities`` says what a model can do, and
-``ReasoningEffort`` what a request asks for.
+``ModelCapabilities`` are what a model can do: how much it takes at once, the reasoning efforts it
+takes, and what it can do: text, hear, see, read, talk. They're stated by the host, or reported by the model's
+provider, and never guessed. An agent has its models, each a ``Model``: which one, what it can do, the ``ReasoningEffort``
+it's asked with and the window it's run with. For anything that needs an ability, the agent uses
+the first of its models that has it.
 
 ### When a provider fails
 

@@ -30,9 +30,9 @@ struct SlidingWindowCompactorTests {
                 try history
                 .applying(
                     .received(
-                        .init(content: GeneratedContent("before"), at: Date()), turn: earlier)
+                        .init(content: try Content("before"), at: Date()), turn: earlier)
                 )
-                .applying(.replied(.init(content: GeneratedContent("ok"), at: Date())))
+                .applying(.replied(.init(content: try Content("ok"), at: Date())))
                 .applying(
                     .compacted(
                         .init(context: GeneratedContent(summary), report: GeneratedContent(summary)),
@@ -45,7 +45,7 @@ struct SlidingWindowCompactorTests {
             let at = Date(timeIntervalSince1970: TimeInterval(index))
             history = try history.applying(
                 .received(
-                    AgentHistory.Input(content: GeneratedContent(exchange.said), at: at), turn: id
+                    AgentHistory.Input(content: try Content(exchange.said), at: at), turn: id
                 ))
             for (step, work) in exchange.work.enumerated() {
                 let call = ToolCall(
@@ -55,7 +55,7 @@ struct SlidingWindowCompactorTests {
                     .resulted(ToolResult(toolCallID: call.id, name: work.name, output: .text(work.result)), at: at))
             }
             if let answer = exchange.answer {
-                history = try history.applying(.replied(AgentHistory.Reply(content: GeneratedContent(answer), at: at)))
+                history = try history.applying(.replied(AgentHistory.Reply(content: try Content(answer), at: at)))
             }
         }
         return (history, ids)
@@ -65,28 +65,19 @@ struct SlidingWindowCompactorTests {
         PromptContext(
             agentID: agentID,
             definition: AgentDefinition(role: agentID.role, behavior: .init(systemPrompt: "sys")),
-            modelConfiguration: ModelConfiguration(model: try AgentModel("test/fake")),
+            models: NonEmpty<[Model]>(Model(id: try AgentModel("test/fake"), abilities: [.text])),
             history: history,
             contextManifest: ContextManifest(items: [])
         )
     }
 
-    private func text(in entry: Transcript.Entry) -> String {
-        let segments: [Transcript.Segment]
+    private func text(in entry: ModelEntry) -> String {
         switch entry {
-        case .instructions(let value): segments = value.segments
-        case .prompt(let value): segments = value.segments
-        case .response(let value): segments = value.segments
-        case .toolOutput(let value): segments = value.segments
-        case .toolCalls, .reasoning: return ""
+        case .instructions(let content), .prompt(let content), .response(let content): content.asText
+        case .toolOutput(let output): output.content?.asText ?? ""
+        case .reasoning(let reasoning): reasoning.content?.asText ?? ""
+        case .toolCalls: ""
         }
-        return segments.map { segment in
-            switch segment {
-            case .text(let value): value.content
-            case .structure(let value): value.content.jsonString
-            case .image: "[image]"
-            }
-        }.joined(separator: "\n")
     }
 
     private func requireCompaction(
@@ -201,7 +192,7 @@ struct SlidingWindowCompactorTests {
                 answer: nil)
         ])
         let ctx = try context(history)
-        let captured = Box<[Transcript.Entry]>()
+        let captured = Box<[ModelEntry]>()
         let result = try requireCompaction(
             await makeCompactor().compact(
                 context: ctx, request: assembleStandardPrompt(ctx), budget: try budget(),
@@ -242,7 +233,7 @@ struct SlidingWindowCompactorTests {
             (0..<5).map { Exchange(said: "message \($0) " + String(repeating: "a", count: 790)) },
             summary: "earlier facts")
         let ctx = try context(history)
-        let captured = Box<[Transcript.Entry]>()
+        let captured = Box<[ModelEntry]>()
         _ = try requireCompaction(
             await makeCompactor().compact(context: ctx, request: assembleStandardPrompt(ctx), budget: try budget()) {
                 request in
@@ -261,7 +252,7 @@ struct SlidingWindowCompactorTests {
         exchanges[3].answer = nil
         let (history, _) = try history(exchanges)
         let ctx = try context(history)
-        let captured = Box<[Transcript.Entry]>()
+        let captured = Box<[ModelEntry]>()
         _ = try requireCompaction(
             await makeCompactor(keepRecentShare: 0.05).compact(
                 context: ctx, request: assembleStandardPrompt(ctx), budget: try budget(8_000),
@@ -293,7 +284,7 @@ struct SlidingWindowCompactorTests {
     func taskInstructionIsTheBuiltInSummaryTask() async throws {
         let (history, _) = try fiveTurns()
         let ctx = try context(history)
-        let captured = Box<[Transcript.Entry]>()
+        let captured = Box<[ModelEntry]>()
         _ = try requireCompaction(
             await makeCompactor().compact(context: ctx, request: assembleStandardPrompt(ctx), budget: try budget()) {
                 request in

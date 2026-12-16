@@ -4,6 +4,12 @@ package import HailCore
 import Logging
 import VirtualActors
 
+#if canImport(FoundationEssentials)
+    import FoundationEssentials
+#else
+    import Foundation
+#endif
+
 /// An agent's runner: the one its model's provider can run on.
 enum Runner: Sendable {
     case anyNode(ModelRunner)
@@ -41,7 +47,7 @@ enum Runner: Sendable {
         }
     }
 
-    func countTokens(_ entries: [Transcript.Entry], tools: [ToolDefinition], for target: ModelRunnerTarget) async throws -> Int {
+    func countTokens(_ entries: [ModelEntry], tools: [ToolDefinition], for target: ModelRunnerTarget) async throws -> Int {
         switch self {
         case .anyNode(let runner): try await runner.countTokens(entries, tools: tools, for: target)
         case .foundationModels(let runner): try await runner.countTokens(entries, tools: tools, for: target)
@@ -64,6 +70,48 @@ enum Runner: Sendable {
         case .anyNode(let runner): try await runner.answer(answer, toCall: call, through: connection)
         case .foundationModels(let runner): try await runner.answer(answer, toCall: call, through: connection)
         case .localModels(let runner): try await runner.answer(answer, toCall: call, through: connection)
+        }
+    }
+
+    func hear(
+        _ audio: Media<AudioFormat>, with model: String, for agentID: AgentID, through connection: ModelConnection<String>
+    ) async throws {
+        switch self {
+        case .anyNode(let runner): try await runner.hear(audio, with: model, for: agentID, through: connection)
+        case .foundationModels(let runner): try await runner.hear(audio, with: model, for: agentID, through: connection)
+        case .localModels(let runner): try await runner.hear(audio, with: model, for: agentID, through: connection)
+        }
+    }
+
+    func listen(with model: String, for agentID: AgentID, through connection: ModelConnection<String>) async throws {
+        switch self {
+        case .anyNode(let runner): try await runner.listen(with: model, for: agentID, through: connection)
+        case .foundationModels(let runner): try await runner.listen(with: model, for: agentID, through: connection)
+        case .localModels(let runner): try await runner.listen(with: model, for: agentID, through: connection)
+        }
+    }
+
+    func hear(more piece: Media<AudioFormat>?, through connection: ModelConnection<String>) async throws {
+        switch self {
+        case .anyNode(let runner): try await runner.hear(more: piece, through: connection)
+        case .foundationModels(let runner): try await runner.hear(more: piece, through: connection)
+        case .localModels(let runner): try await runner.hear(more: piece, through: connection)
+        }
+    }
+
+    func talk(with model: String, for agentID: AgentID, through connection: ModelConnection<String>) async throws {
+        switch self {
+        case .anyNode(let runner): try await runner.talk(with: model, for: agentID, through: connection)
+        case .foundationModels(let runner): try await runner.talk(with: model, for: agentID, through: connection)
+        case .localModels(let runner): try await runner.talk(with: model, for: agentID, through: connection)
+        }
+    }
+
+    func say(_ text: String?, through connection: ModelConnection<String>) async throws {
+        switch self {
+        case .anyNode(let runner): try await runner.say(text, through: connection)
+        case .foundationModels(let runner): try await runner.say(text, through: connection)
+        case .localModels(let runner): try await runner.say(text, through: connection)
         }
     }
 
@@ -172,6 +220,181 @@ struct RunnerEndpoint: ModelEndpoint {
         case let error as ModelEndpointError: error
         case is CancellationError: .cancelled
         default: .unavailable
+        }
+    }
+}
+
+/// An agent's model that hears, as the agent reaches it: the audio is heard on the agent's runner,
+/// wherever its model can run, and the words come back in short calls, as a model's answer does.
+package struct RunnerHearing: Sendable {
+    let runner: Runner
+    let model: String
+    let agentID: AgentID
+    let actorSystem: ClusterSystem
+
+    /// The words said in `audio`.
+    func transcribe(_ audio: Media<AudioFormat>) async throws -> Text {
+        let (runner, model, agentID, system) = (runner, model, agentID, actorSystem)
+        let events = AsyncStream<ModelEvent<String>> { continuation in
+            let (endings, ending) = AsyncStream.makeStream(of: ModelRequestEnding.self, bufferingPolicy: .bufferingNewest(1))
+            let connection = ModelConnection<String>(
+                actorSystem: system, events: continuation, ending: ending, runner: runner)
+            Task {
+                do {
+                    try await runner.hear(audio, with: model, for: agentID, through: connection)
+                } catch {
+                    continuation.yield(.failed(.unavailable))
+                    continuation.finish()
+                    return
+                }
+                switch await endings.first(where: { _ in true }) {
+                case .finished, nil: break
+                case .cancelled: try? await runner.cancel(connection)
+                case .runnerGone: continuation.yield(.failed(.unavailable))
+                }
+                continuation.finish()
+                withExtendedLifetime(connection) {}
+            }
+            continuation.onTermination = { termination in
+                guard case .cancelled = termination else { return }
+                ending.yield(.cancelled)
+            }
+        }
+        for await event in events {
+            switch event {
+            case .generated(let words): return try Text(words)
+            case .failed(let error): throw error
+            default: continue
+            }
+        }
+        throw CancellationError()
+    }
+}
+
+/// An agent's model that talks, as the agent reaches it: the text goes to the agent's runner as
+/// it's written, wherever its model can run, and each piece of audio comes back in a short call.
+package struct RunnerTalking: Sendable {
+    let runner: Runner
+    let model: String
+    let agentID: AgentID
+    let actorSystem: ClusterSystem
+
+    /// `text` said aloud as it arrives, each sentence once it ends: the audio, a piece at a time.
+    func speak(_ text: AsyncStream<String>) -> AsyncThrowingStream<Media<AudioFormat>, any Error> {
+        let (runner, model, agentID, system) = (runner, model, agentID, actorSystem)
+        let (events, event) = AsyncStream.makeStream(of: ModelEvent<String>.self)
+        let (endings, ending) = AsyncStream.makeStream(of: ModelRequestEnding.self, bufferingPolicy: .bufferingNewest(1))
+        let connection = ModelConnection<String>(actorSystem: system, events: event, ending: ending, runner: runner)
+        return AsyncThrowingStream { continuation in
+            let work = Task {
+                do {
+                    try await runner.talk(with: model, for: agentID, through: connection)
+                } catch {
+                    continuation.finish(throwing: ModelEndpointError.unavailable)
+                    return
+                }
+                // The text goes over as it's written, in order, then its end.
+                let writing = Task {
+                    for await piece in text { try await runner.say(piece, through: connection) }
+                    try await runner.say(nil, through: connection)
+                }
+                // Its audio comes back until the runner says it's over.
+                let ended = Task {
+                    if case .runnerGone? = await endings.first(where: { _ in true }) { event.yield(.failed(.unavailable)) }
+                    event.finish()
+                }
+                for await event in events {
+                    switch event {
+                    case .added(.audio(let piece), _): continuation.yield(piece)
+                    case .failed(let error):
+                        writing.cancel()
+                        ended.cancel()
+                        continuation.finish(throwing: error)
+                        return
+                    default: continue
+                    }
+                }
+                writing.cancel()
+                continuation.finish()
+                withExtendedLifetime(connection) {}
+            }
+            continuation.onTermination = { termination in
+                guard case .cancelled = termination else { return }
+                work.cancel()
+                event.finish()
+                Task { try? await runner.cancel(connection) }
+            }
+        }
+    }
+}
+
+/// An agent's model that hears, given audio as it comes, as the agent reaches it: each piece goes
+/// to the agent's runner in a short call, wherever its model can run, and the words come back as
+/// they're heard.
+package struct RunnerListening: Sendable {
+    let runner: Runner
+    let model: String
+    let agentID: AgentID
+    let actorSystem: ClusterSystem
+
+    /// Each thing said in `bytes`, which are `type`, whole, as the model makes it out, until they end
+    /// and the last is heard: 16-bit samples at the rate their type says, as `audio/pcm;rate=24000`.
+    /// Refused for anything else, which it doesn't hear.
+    func listen(to bytes: AsyncStream<Data>, of type: MediaType) -> AsyncThrowingStream<Content, any Error> {
+        let (runner, model, agentID, system) = (runner, model, agentID, actorSystem)
+        let (events, event) = AsyncStream.makeStream(of: ModelEvent<String>.self)
+        let (endings, ending) = AsyncStream.makeStream(of: ModelRequestEnding.self, bufferingPolicy: .bufferingNewest(1))
+        let connection = ModelConnection<String>(actorSystem: system, events: event, ending: ending, runner: runner)
+        return AsyncThrowingStream { continuation in
+            let work = Task {
+                guard type.essence == "audio/pcm", let hertz = type.parameter("rate").flatMap({ Int($0) }),
+                    let rate = try? SampleRate(hertz), let mono = try? Channels(1)
+                else {
+                    continuation.finish(
+                        throwing: AgentRuntimeError.configurationError("\(type) isn't something a model hears as it arrives."))
+                    return
+                }
+                do {
+                    try await runner.listen(with: model, for: agentID, through: connection)
+                } catch {
+                    continuation.finish(throwing: ModelEndpointError.unavailable)
+                    return
+                }
+                // The audio goes over as it comes, in order, then its end.
+                let giving = Task {
+                    for await data in bytes {
+                        try await runner.hear(
+                            more: Media(.pcm16(sampleRate: rate, channels: mono), .data(data)), through: connection)
+                    }
+                    try await runner.hear(more: nil, through: connection)
+                }
+                let ended = Task {
+                    if case .runnerGone? = await endings.first(where: { _ in true }) { event.yield(.failed(.unavailable)) }
+                    event.finish()
+                }
+                for await event in events {
+                    switch event {
+                    // Each thing said, once it's whole; nothing said says nothing.
+                    case .generated(let text):
+                        if let said = try? Content(text) { continuation.yield(said) }
+                    case .failed(let error):
+                        giving.cancel()
+                        ended.cancel()
+                        continuation.finish(throwing: error)
+                        return
+                    default: continue
+                    }
+                }
+                giving.cancel()
+                continuation.finish()
+                withExtendedLifetime(connection) {}
+            }
+            continuation.onTermination = { termination in
+                guard case .cancelled = termination else { return }
+                work.cancel()
+                event.finish()
+                Task { try? await runner.cancel(connection) }
+            }
         }
     }
 }

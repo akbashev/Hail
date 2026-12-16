@@ -59,7 +59,7 @@ struct AnyLanguageModelEndpointTests {
     }
 
     @Test("plain text streaming preserves typed snapshots and deltas")
-    func plainTextStreamingForwardsTypedEvents() async {
+    func plainTextStreamingForwardsTypedEvents() async throws {
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: SnapshotLanguageModel(snapshots: ["hel", "hello"]),
             modelIdentifier: "test",
@@ -67,8 +67,8 @@ struct AnyLanguageModelEndpointTests {
             failures: .swiftErrors
         )
 
-        let entries: [Transcript.Entry] = [
-            .prompt(.init(segments: [.text(.init(content: "hello"))]))
+        let entries: [ModelEntry] = [
+            .prompt(try Content("hello"))
         ]
         var events: [ModelEvent<String>] = []
         for await event in endpoint.stream(
@@ -89,7 +89,7 @@ struct AnyLanguageModelEndpointTests {
     }
 
     @Test("prose for a reply of one text property is that property")
-    func proseForOneTextPropertyIsThatProperty() async {
+    func proseForOneTextPropertyIsThatProperty() async throws {
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: ProseLanguageModel(text: "It's sunny."),
             modelIdentifier: "test",
@@ -99,7 +99,7 @@ struct AnyLanguageModelEndpointTests {
         var events: [ModelEvent<Forecast>] = []
         for await event in endpoint.stream(
             request: ModelRequest(
-                input: "hello", entries: [.prompt(.init(segments: [.text(.init(content: "hello"))]))]),
+                input: "hello", entries: [.prompt(try Content("hello"))]),
             tools: [],
             authority: FullAuthority(),
             generating: Forecast.self,
@@ -118,7 +118,7 @@ struct AnyLanguageModelEndpointTests {
     /// A model that doesn't fill in the reply but writes it as JSON text, bare or in a Markdown
     /// fence, still replied: the JSON is the reply, not text holding it.
     @Test("a reply written as JSON, bare or in a Markdown fence, is that JSON")
-    func aReplyWrittenAsJSONIsItsJSON() async {
+    func aReplyWrittenAsJSONIsItsJSON() async throws {
         for (fenced, expected) in [
             ("```json\n{\"text\": \"It's sunny.\"}\n```", "It's sunny."),
             ("```\n{\"text\": \"It's \\\"sunny\\\".\"}\n```\n", "It's \"sunny\"."),
@@ -142,7 +142,7 @@ struct AnyLanguageModelEndpointTests {
             var events: [ModelEvent<Forecast>] = []
             for await event in endpoint.stream(
                 request: ModelRequest(
-                    input: "hello", entries: [.prompt(.init(segments: [.text(.init(content: "hello"))]))]),
+                    input: "hello", entries: [.prompt(try Content("hello"))]),
                 tools: [],
                 authority: FullAuthority(),
                 generating: Forecast.self,
@@ -159,7 +159,7 @@ struct AnyLanguageModelEndpointTests {
     }
 
     @Test("prose for a reply of more than its text ends as an answer out of shape, with what it wrote")
-    func aTypedRequestAnsweredInProseIsOutOfShape() async {
+    func aTypedRequestAnsweredInProseIsOutOfShape() async throws {
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: ProseLanguageModel(text: "It's sunny."),
             modelIdentifier: "test",
@@ -169,7 +169,7 @@ struct AnyLanguageModelEndpointTests {
         var events: [ModelEvent<DetailedForecast>] = []
         for await event in endpoint.stream(
             request: ModelRequest(
-                input: "hello", entries: [.prompt(.init(segments: [.text(.init(content: "hello"))]))]),
+                input: "hello", entries: [.prompt(try Content("hello"))]),
             tools: [],
             authority: FullAuthority(),
             generating: DetailedForecast.self,
@@ -186,7 +186,7 @@ struct AnyLanguageModelEndpointTests {
     }
 
     @Test("a request's reasoning override reaches the options through the endpoint's switch")
-    func reasoningOverrideReachesOptions() async {
+    func reasoningOverrideReachesOptions() async throws {
         let recorded = RecordedOptions()
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: OptionsRecordingLanguageModel(recorded: recorded),
@@ -197,7 +197,7 @@ struct AnyLanguageModelEndpointTests {
             },
             failures: .swiftErrors
         )
-        let entries: [Transcript.Entry] = [.prompt(.init(segments: [.text(.init(content: "hello"))]))]
+        let entries: [ModelEntry] = [.prompt(try Content("hello"))]
         for reasoning in [ModelReasoningOverride.enabled, .disabled, .providerDefault] {
             for await _ in endpoint.stream(
                 request: ModelRequest(input: "hello", entries: entries, reasoning: reasoning),
@@ -213,8 +213,8 @@ struct AnyLanguageModelEndpointTests {
     /// An answer takes as much as the model's answer size; none said, as much as where it runs lets
     /// it, as Hail sets no size of its own.
     @Test("an answer may take the model's answer size, and with none, what the provider gives it")
-    func anAnswerTakesTheModelsAnswerSize() async {
-        let entries: [Transcript.Entry] = [.prompt(.init(segments: [.text(.init(content: "hello"))]))]
+    func anAnswerTakesTheModelsAnswerSize() async throws {
+        let entries: [ModelEntry] = [.prompt(try Content("hello"))]
         for (answerSize, asked) in [(128_000, 128_000), (nil, nil)] as [(Int?, Int?)] {
             let recorded = RecordedOptions()
             let endpoint = AnyLanguageModelEndpoint(
@@ -254,8 +254,8 @@ struct AnyLanguageModelEndpointTests {
     /// thinking, whoever asks it; one that still doesn't answer fails as one that thought past its
     /// answer.
     @Test("a request that answers nothing is asked again without thinking")
-    func aRequestThatAnswersNothingIsAskedAgainWithoutThinking() async {
-        let entries: [Transcript.Entry] = [.prompt(.init(segments: [.text(.init(content: "hello"))]))]
+    func aRequestThatAnswersNothingIsAskedAgainWithoutThinking() async throws {
+        let entries: [ModelEntry] = [.prompt(try Content("hello"))]
         for (answersWithoutThinking, ending) in [(true, "generated ok"), (false, "failed thoughtPastAnswer")] {
             let recorded = RecordedOptions()
             let endpoint = AnyLanguageModelEndpoint(
@@ -287,8 +287,8 @@ struct AnyLanguageModelEndpointTests {
     /// A request whose answer reached its token limit is cut short, not answered: it's asked again
     /// as one that wrote nothing is.
     @Test("a request whose answer reached its token limit is asked again without thinking")
-    func aRequestCutShortIsAskedAgainWithoutThinking() async {
-        let entries: [Transcript.Entry] = [.prompt(.init(segments: [.text(.init(content: "hello"))]))]
+    func aRequestCutShortIsAskedAgainWithoutThinking() async throws {
+        let entries: [ModelEntry] = [.prompt(try Content("hello"))]
         for (answersWithoutThinking, ending) in [(true, "generated ok"), (false, "failed thoughtPastAnswer")] {
             let recorded = RecordedOptions()
             let endpoint = AnyLanguageModelEndpoint(
@@ -319,7 +319,7 @@ struct AnyLanguageModelEndpointTests {
     }
 
     @Test("text before a tool call isn't an answer: a model that writes nothing after its call fails")
-    func textBeforeACallIsNotAnAnswer() async {
+    func textBeforeACallIsNotAnAnswer() async throws {
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: ToolCallingLanguageModel(narration: ["Let me fix it."], answersAfterCall: false),
             modelIdentifier: "test",
@@ -329,7 +329,7 @@ struct AnyLanguageModelEndpointTests {
         var last: ModelEvent<String>?
         for await event in endpoint.stream(
             request: ModelRequest(
-                input: "fix it", entries: [.prompt(.init(segments: [.text(.init(content: "fix it"))]))]),
+                input: "fix it", entries: [.prompt(try Content("fix it"))]),
             tools: [AnyTool(EffectTool())],
             authority: FullAuthority(),
             generating: String.self,
@@ -358,8 +358,8 @@ struct AnyLanguageModelEndpointTests {
             temperature: 0,
             failures: .swiftErrors
         )
-        let entries: [Transcript.Entry] = [
-            .prompt(.init(segments: [.text(.init(content: "use the tool"))]))
+        let entries: [ModelEntry] = [
+            .prompt(try Content("use the tool"))
         ]
         var requested: [ModelToolCall] = []
         var generated: String?
@@ -388,16 +388,16 @@ struct AnyLanguageModelEndpointTests {
 
     /// A request must answer a prompt: tool outputs are never followed by a new request.
     @Test("a request that doesn't end with a prompt fails, instead of sending an empty one")
-    func requestWithoutPromptFails() async {
+    func requestWithoutPromptFails() async throws {
         let endpoint = AnyLanguageModelEndpoint(
             languageModel: SnapshotLanguageModel(snapshots: ["unused"]),
             modelIdentifier: "test",
             temperature: 0,
             failures: .swiftErrors
         )
-        let entries: [Transcript.Entry] = [
-            .prompt(.init(segments: [.text(.init(content: "use the tool"))])),
-            .toolOutput(.init(id: "call-1", toolName: "effect_test", segments: [.text(.init(content: "done"))])),
+        let entries: [ModelEntry] = [
+            .prompt(try Content("use the tool")),
+            .toolOutput(ToolOutputEntry(callID: "call-1", toolName: "effect_test", content: try Content("done"))),
         ]
         var failed = false
         for await event in endpoint.stream(
@@ -659,10 +659,12 @@ private func describe(_ event: ModelEvent<String>) -> String {
     case .activity(.status(let content)): "status \(text(content))"
     case .activity(.reasoningDelta(let content)): "reasoning \(text(content))"
     case .partialUpdated(let content): "partial \(text(content))"
+    case .added(_, let index): "added at \(index)"
     case .generated(let value): "generated \(value)"
     case .toolCall(let toolCall): "call \(toolCall.call.name)"
     case .usage: "usage"
     case .contextUsage: "context usage"
+    case .toolRound(let round): "round from \(round.firstCallID)"
     case .failed(let error): "failed \(error)"
     }
 }

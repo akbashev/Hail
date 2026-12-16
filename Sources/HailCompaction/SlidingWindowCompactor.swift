@@ -93,14 +93,17 @@ public struct SlidingWindowCompactor: ContextCompactor {
         }
 
         let summaryBudget = candidate.summaryBudget(retained: retained, outputBudget: outputBudget)
+        let entries: [ModelEntry]
+        do {
+            entries = try SummaryPrompt.entries(
+                priorSummary: history.earlier?.summary, fold: candidate.fold,
+                task: CompactionTask.instructions(for: Output.self), outputBudget: summaryBudget)
+        } catch {
+            // What's folded says nothing: there's nothing to summarize.
+            return .unchanged
+        }
         let output = try await summarize(
-            CompactionSummaryRequest(
-                entries: SummaryPrompt.entries(
-                    priorSummary: history.earlier?.summary,
-                    fold: candidate.fold,
-                    task: CompactionTask.instructions(for: Output.self),
-                    outputBudget: summaryBudget),
-                maxOutputTokens: max(1, summaryBudget)))
+            CompactionSummaryRequest(entries: entries, maxOutputTokens: max(1, summaryBudget)))
         let contextValue = try contextProjection(
             output, ContextProjectionBudget(availableTokens: summaryBudget, outputReserve: summaryBudget))
         let compacted = candidate.fold.summarized(
@@ -153,13 +156,13 @@ public struct SlidingWindowCompactor: ContextCompactor {
     private func cost(_ turn: AgentHistory.ClosedTurn) -> Int {
         let answer: Int =
             switch turn.outcome {
-            case .replied(let reply): estimator.estimate(Self.text(of: reply.content))
+            case .replied(let reply): estimator.estimate(reply.content.asText)
             case .failed, .cancelled, .interrupted: 0
             }
         let landed = turn.steps.map { step in
             if case .resulted(let result, _) = step, result.landed != nil { cost(step) } else { 0 }
         }
-        return estimator.estimate(Self.text(of: turn.input.content)) + answer + landed.reduce(0, +)
+        return estimator.estimate(turn.input.content.asText) + answer + landed.reduce(0, +)
     }
 
     /// What one step of work takes in a request: a call with its arguments, or a result.
@@ -168,7 +171,7 @@ public struct SlidingWindowCompactor: ContextCompactor {
         case .called(let call, _): estimator.estimate(call.name + call.arguments.jsonString)
         case .resulted(let result, _): estimator.estimate(result.output.textRepresentation)
         case .noticed(let notice, _): estimator.estimate(notice.words)
-        case .said(let more): estimator.estimate(Self.text(of: more.content))
+        case .said(let more): estimator.estimate(more.content.asText)
         }
     }
 
@@ -179,7 +182,7 @@ public struct SlidingWindowCompactor: ContextCompactor {
     ) throws(AgentRuntimeError) -> AgentHistory.KeptInputs {
         let inputs = try Self.fold(history, through: through, kept: .all).kept
         let newestFirst = inputs.reversed().map {
-            (turn: $0.turn, cost: estimator.estimate(Self.text(of: $0.input.content)))
+            (turn: $0.turn, cost: estimator.estimate($0.input.content.asText))
         }
         let totals = newestFirst.reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1.cost) }
         let fitting = totals.prefix { $0 <= budget }.count
@@ -199,11 +202,6 @@ public struct SlidingWindowCompactor: ContextCompactor {
         } catch {
             throw .invalidHistory(error)
         }
-    }
-
-    private static func text(of content: GeneratedContent) -> String {
-        if case .string(let text) = content.kind { return text }
-        return content.jsonString
     }
 
     /// The tokens a compacted request may take. The estimator undercounts rendered chat

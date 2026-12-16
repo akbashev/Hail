@@ -33,7 +33,7 @@ struct RepeatedCrashTests {
         let result = { (id: String) in ToolResult(toolCallID: id, name: "read_file", output: .text("ok")) }
         var state = AgentState(agentID: AgentID(role: Role("coder"), contextID: AgentContextID("T-1")))
         let input = AgentHistory.Input(
-            content: GeneratedContent("hello"), at: Date(timeIntervalSince1970: 2_000))
+            content: try Content("hello"), at: Date(timeIntervalSince1970: 2_000))
 
         try state.apply(.history(.received(input, turn: TurnID("t1"))))
         for (round, id) in ["call-1", "call-2"].enumerated() {
@@ -44,7 +44,7 @@ struct RepeatedCrashTests {
             #expect(state.history.open?.id == TurnID("t1"))
         }
         try state.apply(
-            .history(.replied(.init(content: GeneratedContent("done"), at: Date(timeIntervalSince1970: 4_100)))))
+            .history(.replied(.init(content: try Content("done"), at: Date(timeIntervalSince1970: 4_100)))))
 
         #expect(state.history.closed.count == 1)
         #expect(state.history.closed[0].steps.count == 4)
@@ -77,7 +77,7 @@ struct CorruptedJournalTests {
     @Test("a torn tail event throws and never partially applies")
     func tornTailThrowsAndKeepsState() throws {
         let input = AgentHistory.Input(
-            content: GeneratedContent("hello"), at: Date(timeIntervalSince1970: 2_000))
+            content: try Content("hello"), at: Date(timeIntervalSince1970: 2_000))
         var state = AgentState(agentID: AgentID(role: Role("coder"), contextID: AgentContextID("T-1")))
 
         let validLines = [

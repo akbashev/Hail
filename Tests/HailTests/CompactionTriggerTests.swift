@@ -129,9 +129,9 @@ struct CompactionFailurePolicyTests {
                 try history
                 .applying(
                     .received(
-                        .init(content: GeneratedContent(next.element), at: at), turn: TurnID())
+                        .init(content: try Content(next.element), at: at), turn: TurnID())
                 )
-                .applying(.replied(.init(content: GeneratedContent("ok"), at: at)))
+                .applying(.replied(.init(content: try Content("ok"), at: at)))
         }
     }
 
@@ -152,7 +152,7 @@ struct CompactionFailurePolicyTests {
         let promptContext = PromptContext(
             agentID: agentID,
             definition: definition,
-            modelConfiguration: ModelConfiguration(model: try! AgentModel("test/fake")),
+            models: NonEmpty<[Model]>(Model(id: try! AgentModel("test/fake"), abilities: [.text])),
             history: try history(["one", "two", "three"]),
             contextManifest: ContextManifest(items: []),
             instructions: instructions()
@@ -184,7 +184,7 @@ struct CompactionFailurePolicyTests {
                 let promptContext = PromptContext(
                     agentID: agentID,
                     definition: definition,
-                    modelConfiguration: ModelConfiguration(model: try! AgentModel("test/fake")),
+                    models: NonEmpty<[Model]>(Model(id: try! AgentModel("test/fake"), abilities: [.text])),
                     history: AgentHistory(),
                     contextManifest: ContextManifest(items: []),
                     instructions: PromptAssemblyInstructions(task: "Rules: test.")

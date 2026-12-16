@@ -59,13 +59,18 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
 public enum AgentRunEvent<Output>: Codable, Sendable
 where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
     case runStarted(agentID: AgentID, at: Date)
-    /// The input the run answers was received.
+    /// The input the run answers was received, whole: what arrives in parts is received once it
+    /// has all arrived, as one input.
     case received(AgentHistory.Input, at: Date)
     /// A cumulative structured snapshot produced while the model is still
     /// generating. Consumers should replace their current preview with this
     /// value; the final typed result arrives separately as
     /// ``responseRecorded(content:at:)``.
     case modelOutputPartialUpdated(content: Output.PartiallyGenerated, at: Date)
+    /// A piece that adds to the model's output, such as the next piece of its audio: it comes
+    /// after the pieces before it at `index`, the part of the output it belongs to, and replaces
+    /// nothing. Pieces pass through to the caller, and aren't kept in the agent's history.
+    case modelOutputAdded(part: Part, index: Int, at: Date)
     case modelOutputGenerated(content: Output, at: Date)
     case toolRequested(toolCall: ToolCall, at: Date)
     case toolCompleted(result: ToolResult, at: Date)

@@ -89,11 +89,12 @@ for try await update in stream {
 }
 ```
 
-Anyone can also follow an agent, whoever started its turns. Its ``AgentActivity`` carries the reply
-so far as content, which a follower that knows the reply's type reads as its partial:
+Anyone can also follow an agent, whoever started its turns and on whatever node it runs: the agent
+is a distributed sequence of its ``AgentActivity``, which carries the reply so far as content, which
+a follower that knows the reply's type reads as its partial:
 
 ```swift
-for await activity in scout {
+for try await activity in scout {
     if case .turn(.progress(.partial(let content)), _) = activity {
         let soFar = try ChatReply.PartiallyGenerated(content)
         print(soFar.content ?? "")

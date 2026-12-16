@@ -1,4 +1,4 @@
-public import AnyLanguageModel
+import AnyLanguageModel
 public import HailCore
 public import Tokenizers
 
@@ -83,7 +83,7 @@ public struct TokenCounter: Sendable {
     }
 
     public func count(
-        messages: [Transcript.Entry],
+        messages: [ModelEntry],
         tools: [ToolDefinition] = []
     ) throws -> Int {
         let prompt = messages.map(message)
@@ -91,24 +91,26 @@ public struct TokenCounter: Sendable {
         return try tokenizer.applyChatTemplate(messages: prompt, tools: toolSpecs).count
     }
 
-    private func message(_ entry: Transcript.Entry) -> [String: any Sendable] {
+    private func message(_ entry: ModelEntry) -> [String: any Sendable] {
         switch entry {
-        case .instructions(let instructions):
-            return ["role": "system", "content": render(instructions.segments)]
-        case .prompt(let prompt):
-            return ["role": "user", "content": render(prompt.segments)]
-        case .response(let response):
-            return ["role": "assistant", "content": render(response.segments)]
+        case .instructions(let content):
+            return ["role": "system", "content": content.asText]
+        case .prompt(let content):
+            return ["role": "user", "content": content.asText]
+        case .response(let content):
+            return ["role": "assistant", "content": content.asText]
+        case .reasoning(let reasoning):
+            return ["role": "assistant", "content": reasoning.content?.asText ?? ""]
         case .toolCalls(let calls):
             return [
                 "role": "assistant",
                 "content": "",
-                "tool_calls": calls.map { call in
+                "tool_calls": calls.calls.map { call in
                     [
                         "id": call.id,
                         "type": "function",
                         "function": [
-                            "name": call.toolName,
+                            "name": call.name,
                             "arguments": call.arguments.jsonString,
                         ] as [String: any Sendable],
                     ] as [String: any Sendable]
@@ -117,22 +119,10 @@ public struct TokenCounter: Sendable {
         case .toolOutput(let output):
             return [
                 "role": "tool",
-                "content": render(output.segments),
-                "tool_call_id": output.id,
+                "content": output.content?.asText ?? "",
+                "tool_call_id": output.callID,
             ]
-        case .reasoning(let reasoning):
-            return ["role": "assistant", "content": render(reasoning.segments)]
         }
-    }
-
-    private func render(_ segments: [Transcript.Segment]) -> String {
-        segments.map { segment in
-            switch segment {
-            case .text(let text): return text.content
-            case .structure(let structure): return structure.content.jsonString
-            case .image: return "[image]"
-            }
-        }.joined(separator: "\n")
     }
 
     private func tool(_ tool: ToolDefinition) -> [String: any Sendable] {

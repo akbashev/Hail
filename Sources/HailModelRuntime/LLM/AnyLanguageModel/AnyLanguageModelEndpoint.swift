@@ -45,7 +45,7 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
         effectiveContextWindow: Int? = nil,
         answerSize: Int? = nil,
         countTokens: (
-            @Sendable ([Transcript.Entry], [ToolDefinition]) async throws(AgentRuntimeError) -> Int
+            @Sendable ([ModelEntry], [ToolDefinition]) async throws(AgentRuntimeError) -> Int
         )? = nil,
         generationOptions: GenerationOptions? = nil,
         reasoningSwitch: ReasoningSwitch? = nil,
@@ -124,15 +124,16 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
         public static func system(
             model: String,
             temperature: Double,
-            contextWindow: Int?
+            contextWindow: Int?,
         ) -> Self {
             let languageModel = SystemLanguageModel.default
-            var countTokens: (@Sendable ([Transcript.Entry], [ToolDefinition]) async throws(AgentRuntimeError) -> Int)?
+            var countTokens: (@Sendable ([ModelEntry], [ToolDefinition]) async throws(AgentRuntimeError) -> Int)?
             #if compiler(>=6.3)
                 if #available(macOS 26.4, iOS 26.4, visionOS 26.4, *) {
                     countTokens = { entries, tools throws(AgentRuntimeError) in
                         do {
-                            return try await languageModel.tokenCount(for: Self.offering(tools, in: entries))
+                            return try await languageModel.tokenCount(
+                                for: Self.offering(tools, in: try TranscriptMapping.transcript(from: entries)))
                         } catch is CancellationError {
                             throw .cancelled
                         } catch {
@@ -174,7 +175,7 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
             modelPath: String,
             temperature: Double,
             contextWindow: Int,
-            gpuLayers: Int32 = LlamaLanguageModel.defaultGPULayerCount
+            gpuLayers: Int32 = LlamaLanguageModel.defaultGPULayerCount,
         ) -> Self {
             var options = GenerationOptions(temperature: temperature)
             options[custom: LlamaLanguageModel.self] = .init(
@@ -260,6 +261,9 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
                             continuation.yield(.partialUpdated(snapshot.rawContent))
                         }
                         for event in usageEvents(of: response, in: session) { continuation.yield(event) }
+                        for round in Self.toolRounds(in: session.transcript) {
+                            continuation.yield(.toolRound(round))
+                        }
 
                         switch try response.ending() {
                         case .answered(let output):
@@ -304,6 +308,36 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    /// The rounds of tool calls the model made in the request a session ran, after the prompt it
+    /// answered: each with what it reasoned to make them, and its provider's state for the round and
+    /// for each call.
+    static func toolRounds(in transcript: Transcript) -> [ToolRound] {
+        let entries = Array(transcript)
+        guard let prompt = entries.lastIndex(where: { if case .prompt = $0 { true } else { false } }) else { return [] }
+        var rounds: [ToolRound] = []
+        var reasoning: [ModelReasoning] = []
+        for entry in entries[entries.index(after: prompt)...] {
+            switch entry {
+            case .reasoning(let reasoned):
+                if let given = ModelReasoning.given(back: reasoned) { reasoning.append(given) }
+            case .toolCalls(let calls):
+                guard let first = calls.first else { continue }
+                rounds.append(
+                    ToolRound(
+                        firstCallID: first.id, reasoning: reasoning, state: calls.providerMetadata.map(ProviderState.init),
+                        callStates: Dictionary(
+                            uniqueKeysWithValues: calls.compactMap { call in
+                                call.providerMetadata.map { (call.id, ProviderState(values: $0)) }
+                            })))
+                reasoning = []
+            default:
+                // Reasoning before anything but calls isn't given back.
+                reasoning = []
+            }
+        }
+        return rounds
     }
 
     /// The most rounds of tool calls one request takes, when its caller doesn't count its calls.
@@ -377,7 +411,7 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
             modelPath: String,
             temperature: Double,
             contextWindow: Int,
-            gpuLayers: Int32
+            gpuLayers: Int32,
         ) -> AnyLanguageModelEndpoint {
             let key = Key(
                 modelPath: modelPath,
@@ -485,5 +519,32 @@ public enum OllamaContext: Sendable, Equatable {
         switch self {
         case .given(let tokens), .own(let tokens): tokens
         }
+    }
+}
+
+extension ModelReasoning {
+    /// `reasoning`, as Hail gives it back: its words when it has some, with its provider's state;
+    /// else only that state; none when it has neither.
+    static func given(back reasoning: Transcript.Reasoning) -> ModelReasoning? {
+        let state =
+            reasoning.signature == nil && reasoning.metadata.isEmpty
+            ? nil
+            : ProviderState(signature: reasoning.signature, values: reasoning.metadata.mapValues(\.jsonString))
+        let words = reasoning.segments.compactMap { segment -> Part? in
+            switch segment {
+            case .text(let text): (try? Text(text.content)).map(Part.text)
+            case .structure(let structure): .structured(structure.content)
+            case .image: nil
+            }
+        }
+        if let parts = try? NonEmpty(words) { return .shown(Content(parts), state: state) }
+        return state.map(ModelReasoning.sealed)
+    }
+}
+
+extension ProviderState {
+    /// A provider's metadata, as its state.
+    init(_ values: [String: String]) {
+        self.init(values: values)
     }
 }

@@ -9,7 +9,7 @@ extension Agent {
     /// that stops reading does.
     ///
     /// Asked again with the same `id`, it isn't answered twice: the reply it gave is given again.
-    public nonisolated func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+    public nonisolated func respond<Input: ContentRepresentable & Codable & Sendable, Output>(
         to input: Input,
         id: InputID = InputID(),
         generating type: Output.Type = Output.self
@@ -19,7 +19,7 @@ extension Agent {
     }
 
     @available(*, deprecated, renamed: "respond(to:)")
-    public nonisolated func respond<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+    public nonisolated func respond<Input: ContentRepresentable & Codable & Sendable, Output>(
         _ input: Input
     ) async throws -> Output
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
@@ -32,7 +32,7 @@ extension Agent {
     ///
     /// Asked again with the same `id`, it isn't answered twice: while its turn still runs the agent
     /// is busy with it, and once it replied, its reply is given again.
-    public nonisolated func streamResponse<Input: ConvertibleToGeneratedContent & Codable & Sendable, Output>(
+    public nonisolated func streamResponse<Input: ContentRepresentable & Codable & Sendable, Output>(
         to input: Input,
         id: InputID = InputID(),
         generating type: Output.Type = Output.self
@@ -52,7 +52,7 @@ extension Agent {
         generating type: Output.Type = Output.self
     ) -> ResponseStream<Output>
     where
-        Inputs.Element: ConvertibleToGeneratedContent & Codable & Sendable & Identifiable,
+        Inputs.Element: FrameRepresentable & Identifiable,
         Inputs.Element.ID == InputID,
         Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
     {
@@ -69,20 +69,21 @@ extension Agent {
         generating type: Output.Type = Output.self
     ) -> ResponseStream<Output>
     where
-        Inputs.Element: ConvertibleToGeneratedContent & Codable & Sendable,
+        Inputs.Element: FrameRepresentable,
         Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
     {
         stream(to: inputs, generating: type) { _ in InputID() }
     }
 
-    /// The stream behind every form: each input given to the agent under the id `id` says it has.
+    /// The stream behind every form: each input given to the agent as its frame, under the id `id`
+    /// says it has.
     private nonisolated func stream<Inputs: AsyncSequence & Sendable, Output>(
         to inputs: Inputs,
         generating type: Output.Type,
         id: @escaping @Sendable (Inputs.Element) -> InputID
     ) -> ResponseStream<Output>
     where
-        Inputs.Element: ConvertibleToGeneratedContent & Codable & Sendable,
+        Inputs.Element: FrameRepresentable,
         Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
     {
         let agent = self
@@ -112,6 +113,8 @@ extension Agent {
                 do {
                     for try await input in inputs {
                         let id = id(input)
+                        // Its frame is what's sent: that crosses to the agent, whatever gave it.
+                        let input = try input.frame
                         var receipt = try await agent.receive(input, id: id, through: connection)
                         while case .later(let ending) = receipt {
                             while !over.contains(ending), let turn = await idling.next() { over.insert(turn) }
@@ -123,6 +126,8 @@ extension Agent {
                             opened.add(turn)
                         }
                     }
+                    // All of it is said: what was arriving in pieces has ended.
+                    try await agent.saidAll(through: connection)
                     while !sent.isSubset(of: over), let turn = await idling.next() { over.insert(turn) }
                     continuation.finish()
                 } catch {
@@ -137,6 +142,7 @@ extension Agent {
                 // own, as the stream's is cancelled. One that ended, answered or failed, stops nothing.
                 guard case .cancelled = termination else { return }
                 Task {
+                    try? await agent.saidAll(through: connection)
                     for turn in opened.turns { try? await agent.stop(turn) }
                     withExtendedLifetime(connection) {}
                 }

@@ -14,13 +14,13 @@ import Testing
 struct AnswerOutOfShapeTests {
     let agentID = AgentID(role: Role("tester"), contextID: AgentContextID("out-of-shape"))
 
-    private func run(_ model: OutOfShape) async throws -> (steps: [String], requests: [[Transcript.Entry]]) {
+    private func run(_ model: OutOfShape) async throws -> (steps: [String], requests: [[ModelEntry]]) {
         let journal = Journal()
         let definition = AgentDefinition(role: agentID.role, behavior: .init(systemPrompt: "sys"))
         let context: @Sendable () async -> TurnContext = { [agentID] in
             let promptContext = PromptContext(
                 agentID: agentID, definition: definition,
-                modelConfiguration: ModelConfiguration(model: try! AgentModel("test/fake")),
+                models: NonEmpty<[Model]>(Model(id: try! AgentModel("test/fake"), abilities: [.text])),
                 history: await journal.history, contextManifest: ContextManifest(items: []),
                 instructions: PromptAssemblyInstructions(task: "Rules: test."))
             return TurnContext(
@@ -34,12 +34,12 @@ struct AnswerOutOfShapeTests {
             clock: ContinuousClock(), maxToolRounds: 8)
 
         let system = await ClusterSystem("answer-out-of-shape") { $0.bindPort = Int.random(in: 30_000...40_000) }
-        defer { _ = try? system.shutdown() }
+        defer { system.shutDownOffTasks() }
         let connection = AgentConnection<String>(actorSystem: system) { _ in }
         do {
             try await loop.run(
-                "weather",
-                opening: .received(.init(content: GeneratedContent("weather"), at: Date())),
+                try Content("weather"),
+                opening: .received(.init(content: try Content("weather"), at: Date())),
                 through: connection)
         } catch {}
         let steps = await journal.events.compactMap { event -> String? in
@@ -47,7 +47,7 @@ struct AnswerOutOfShapeTests {
             switch history {
             case .received: return "received"
             case .noticed(.answerOutOfShape(let written), _): return "noticed \(written)"
-            case .replied(let reply): return "replied \(reply.content.textValue ?? "")"
+            case .replied(let reply): return "replied \(reply.content.asText)"
             case .failed(let failure): return "failed \(failure.error)"
             default: return nil
             }
@@ -65,8 +65,8 @@ struct AnswerOutOfShapeTests {
             Issue.record("The second request doesn't end with the notice")
             return
         }
-        #expect(notice.segments.description.contains("your answer wasn't in the form asked for"))
-        #expect(notice.segments.description.contains("It's sunny."))
+        #expect(notice.asText.contains("your answer wasn't in the form asked for"))
+        #expect(notice.asText.contains("It's sunny."))
     }
 
     @Test("a model that keeps answering out of shape fails the turn, saying why")
@@ -96,7 +96,7 @@ private final class OutOfShape: ModelEndpoint, Sendable {
     let model = "test/fake"
     let effectiveContextWindow: Int? = 16_384
     let timesOutOfShape: Int
-    let requests = Mutex<[[Transcript.Entry]]>([])
+    let requests = Mutex<[[ModelEntry]]>([])
 
     init(timesOutOfShape: Int) {
         self.timesOutOfShape = timesOutOfShape

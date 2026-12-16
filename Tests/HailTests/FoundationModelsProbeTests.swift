@@ -57,9 +57,9 @@ import Testing
                 Issue.record("Expected the on-device model to count tokens")
                 return
             }
-            let entries: [AnyLanguageModel.Transcript.Entry] = [
-                .instructions(.init(segments: [.text(.init(content: "You set reminders."))], toolDefinitions: [])),
-                .prompt(.init(segments: [.text(.init(content: "Remind me at 11:00 to call home."))])),
+            let entries: [ModelEntry] = [
+                .instructions(try Content("You set reminders.")),
+                .prompt(try Content("Remind me at 11:00 to call home.")),
             ]
             let tool = ToolDefinition(
                 name: "probe_reminder", description: "Sets a reminder at an exact clock time.",
@@ -89,15 +89,10 @@ import Testing
                 temperature: 0.2,
                 failures: .swiftErrors
             )
-            let entries: [AnyLanguageModel.Transcript.Entry] = [
+            let entries: [ModelEntry] = [
                 .prompt(
-                    .init(segments: [
-                        .text(
-                            .init(
-                                content:
-                                    "Set a reminder at 11:00 to ask the kids to finish watching iPads. Use the probe_reminder tool."
-                            ))
-                    ]))
+                    try Content(
+                        "Set a reminder at 11:00 to ask the kids to finish watching iPads. Use the probe_reminder tool."))
             ]
             for await event in endpoint.stream(
                 request: ModelRequest(input: "x", entries: entries),

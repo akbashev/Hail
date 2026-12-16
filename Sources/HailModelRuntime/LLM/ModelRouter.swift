@@ -1,4 +1,5 @@
 public import AnyLanguageModel
+public import AnySpeechModel
 public import HailCore
 public import ScopedEffect
 
@@ -14,13 +15,110 @@ public import ScopedEffect
 /// is supplied by Hail; the router does not retain provider endpoints between turns.
 public actor ModelRouter {
     private let modelEndpointProvider: ModelEndpointProvider?
+    private let speechModelProvider: SpeechModelProvider?
     private let configuration: ModelRouterConfiguration
+
+    /// A host's own model that hears or talks, for a model Hail doesn't make itself: one of
+    /// any-speech-model's, as a host's language models are AnyLanguageModel's. What it can do, it
+    /// says itself, as any of those does. `nil` leaves it to Hail's providers.
+    public typealias SpeechModelProvider = @Sendable (AgentModel, AgentID) async throws -> (any SpeechModel)?
+
     public init(
         configuration: ModelRouterConfiguration,
-        modelEndpointProvider: ModelEndpointProvider? = nil
+        modelEndpointProvider: ModelEndpointProvider? = nil,
+        speechModelProvider: SpeechModelProvider? = nil
     ) {
         self.configuration = configuration
         self.modelEndpointProvider = modelEndpointProvider
+        self.speechModelProvider = speechModelProvider
+    }
+
+    /// The model that hears named `model`, for `agentID`: the host's, when it makes it; else as
+    /// the configuration reaches its provider.
+    package func hearing(for model: String, agentID: AgentID) async throws(ModelRouterError)
+        -> any SpeechTranscriptionModel
+    {
+        let parsed = try Self.parseModel(effectiveModelIdentifier(model))
+        guard let hears = try await speechModel(parsed, agentID: agentID, onDevice: Self.systemHearing, ifNone: { reached, name in
+            OpenAISpeechTranscriptionModel(endpoint: reached, model: name)
+        }) as? any SpeechTranscriptionModel else { throw .unsupportedProvider(parsed.provider.rawValue) }
+        return hears
+    }
+
+    /// The model that hears someone as they speak named `model`, for `agentID`: the host's, when
+    /// it makes it; else Apple's on this device, or OpenAI's realtime transcription.
+    package func listening(for model: String, agentID: AgentID) async throws(ModelRouterError)
+        -> any LiveSpeechTranscriptionModel
+    {
+        let parsed = try Self.parseModel(effectiveModelIdentifier(model))
+        guard let hears = try await speechModel(parsed, agentID: agentID, onDevice: Self.systemHearing, ifNone: { reached, name in
+            OpenAISpeechTranscriptionModel(endpoint: reached, model: name)
+        }) as? any LiveSpeechTranscriptionModel else { throw .unsupportedProvider(parsed.provider.rawValue) }
+        return hears
+    }
+
+    /// The model that talks named `model`, for `agentID`: the host's, when it makes it; else as
+    /// the configuration reaches its provider.
+    package func talking(for model: String, agentID: AgentID) async throws(ModelRouterError)
+        -> any SpeechSynthesisModel
+    {
+        let parsed = try Self.parseModel(effectiveModelIdentifier(model))
+        guard let talks = try await speechModel(parsed, agentID: agentID, onDevice: Self.systemTalking, ifNone: { reached, name in
+            OpenAISpeechSynthesisModel(endpoint: reached, model: name)
+        }) as? any SpeechSynthesisModel else { throw .unsupportedProvider(parsed.provider.rawValue) }
+        return talks
+    }
+
+    /// Apple's recognizer on this device, where it has one.
+    private static var systemHearing: (any SpeechModel)? {
+        #if canImport(Speech) && canImport(AVFAudio)
+            SystemSpeechTranscriptionModel()
+        #else
+            nil
+        #endif
+    }
+
+    /// Apple's voice on this device, where it has one.
+    private static var systemTalking: (any SpeechModel)? {
+        #if canImport(AVFAudio)
+            SystemSpeechSynthesisModel()
+        #else
+            nil
+        #endif
+    }
+
+    /// The host's speech model for `model`; or Apple's on this device, `onDevice`, for the system's
+    /// provider; or the one `make` makes where the configuration reaches its provider: OpenAI's, or
+    /// a server compatible with it, such as Ollama's.
+    private func speechModel(
+        _ model: AgentModel, agentID: AgentID, onDevice: (any SpeechModel)?,
+        ifNone make: (OpenAIEndpoint, String) -> any SpeechModel
+    ) async throws(ModelRouterError) -> any SpeechModel {
+        do {
+            if let own = try await speechModelProvider?(model, agentID) { return own }
+        } catch {
+            throw .endpointProviderFailed(model.provider, String(describing: error))
+        }
+        let reached: OpenAIEndpoint
+        switch model.provider {
+        case .system:
+            guard let onDevice else { throw .unsupportedProvider(model.provider.rawValue) }
+            return onDevice
+        case .openAI:
+            reached = .openAI(apiKey: try configuration.apiKey(for: .openAI))
+        case .openAICompatible:
+            reached = .compatible(
+                baseURL: try configuration.baseURL(for: .openAICompatible),
+                apiKey: configuration.apiKeys[.openAICompatible])
+        case .ollama:
+            // Ollama speaks OpenAI's speech API under `v1`.
+            reached = .compatible(
+                baseURL: try configuration.baseURL(for: .ollama).appendingPathComponent("v1"),
+                apiKey: configuration.apiKeys[.ollama])
+        default:
+            throw .unsupportedProvider(model.provider.rawValue)
+        }
+        return make(reached, model.id.rawValue)
     }
 
     /// Returns an endpoint for the given configuration.
@@ -33,7 +131,8 @@ public actor ModelRouter {
         workspace: AgentWorkspace? = nil,
         executionPolicy: AgentExecutionPolicy = .autonomousWorkspace,
         authority: (any Authority)? = nil,
-        reasoningEffort: ReasoningEffort? = nil
+        reasoningEffort: ReasoningEffort? = nil,
+        contextWindow: Int? = nil
     ) async throws(ModelRouterError) -> any ModelEndpoint {
         return try await makeEndpoint(
             for: model,
@@ -41,7 +140,8 @@ public actor ModelRouter {
             workspace: workspace,
             executionPolicy: executionPolicy,
             authority: authority,
-            reasoningEffort: reasoningEffort
+            reasoningEffort: reasoningEffort,
+            contextWindow: contextWindow
         )
     }
 
@@ -66,18 +166,27 @@ public actor ModelRouter {
         workspace: AgentWorkspace?,
         executionPolicy: AgentExecutionPolicy,
         authority: (any Authority)? = nil,
-        reasoningEffort: ReasoningEffort? = nil
+        reasoningEffort: ReasoningEffort? = nil,
+        contextWindow: Int? = nil
     ) async throws(ModelRouterError) -> any ModelEndpoint {
         let effectiveModel = effectiveModelIdentifier(model)
         guard !effectiveModel.isEmpty else {
             throw ModelRouterError.invalidModel(.empty)
         }
         let model = try Self.parseModel(effectiveModel)
-        let reasoning = configuration.selection(
-            for: reasoningEffort,
-            model: model
-        )
-        try configuration.validate(reasoning: reasoning, for: model)
+        let provider = model.provider
+        let modelName = model.id.rawValue
+        let capabilities: ModelCapabilities
+        do {
+            capabilities = try await configuration.capabilities.capabilities(model)
+        } catch {
+            throw .capabilitiesUnavailable(provider, modelName, String(describing: error))
+        }
+        if let contextWindow, let size = capabilities.contextSize, contextWindow > size {
+            throw .contextWindowBeyondModel(provider, modelName, window: contextWindow, size: size)
+        }
+        let reasoning = configuration.selection(for: reasoningEffort, capabilities: capabilities.reasoning)
+        try configuration.validate(reasoning: reasoning, for: model, capabilities: capabilities.reasoning)
         do {
             if let endpoint = try await modelEndpointProvider?(
                 ModelEndpointRequest(
@@ -86,7 +195,9 @@ public actor ModelRouter {
                     workspace: workspace,
                     executionPolicy: executionPolicy,
                     authority: authority,
-                    reasoning: reasoning
+                    reasoning: reasoning,
+                    capabilities: capabilities,
+                    contextWindow: contextWindow
                 )
             ) {
                 return endpoint
@@ -94,8 +205,8 @@ public actor ModelRouter {
         } catch {
             throw ModelRouterError.endpointProviderFailed(model.provider, String(describing: error))
         }
-        let provider = model.provider
-        let modelName = model.id.rawValue
+        // A provider's model runs with its whole context size, unless the agent keeps to less.
+        let window = contextWindow ?? capabilities.contextSize
 
         switch provider {
         case .moonshot:
@@ -109,7 +220,8 @@ public actor ModelRouter {
                 ),
                 modelIdentifier: modelName,
                 temperature: configuration.temperature,
-                effectiveContextWindow: await configuration.contextWindow(for: model, agentID: agentID),
+                effectiveContextWindow: window,
+                answerSize: capabilities.answerSize,
                 generationOptions: try Self.generationOptions(
                     provider: provider,
                     model: modelName,
@@ -128,7 +240,8 @@ public actor ModelRouter {
                 ),
                 modelIdentifier: modelName,
                 temperature: configuration.temperature,
-                effectiveContextWindow: await configuration.contextWindow(for: model, agentID: agentID),
+                effectiveContextWindow: window,
+                answerSize: capabilities.answerSize,
                 generationOptions: try Self.generationOptions(
                     provider: provider,
                     model: modelName,
@@ -147,7 +260,8 @@ public actor ModelRouter {
                 ),
                 modelIdentifier: modelName,
                 temperature: configuration.temperature,
-                effectiveContextWindow: await configuration.contextWindow(for: model, agentID: agentID),
+                effectiveContextWindow: window,
+                answerSize: capabilities.answerSize,
                 generationOptions: try Self.generationOptions(
                     provider: provider,
                     model: modelName,
@@ -166,7 +280,8 @@ public actor ModelRouter {
                 ),
                 modelIdentifier: modelName,
                 temperature: configuration.temperature,
-                effectiveContextWindow: await configuration.contextWindow(for: model, agentID: agentID),
+                effectiveContextWindow: window,
+                answerSize: capabilities.answerSize,
                 generationOptions: try Self.geminiGenerationOptions(
                     model: modelName,
                     temperature: configuration.temperature,
@@ -177,20 +292,6 @@ public actor ModelRouter {
 
         case .ollama:
             let baseURL = try configuration.baseURL(for: .ollama)
-            let numContext: Int?
-            do {
-                numContext = try await configuration.contextWindowResolver.resolve(
-                    for: model,
-                    baseURL: baseURL,
-                    agentID: agentID
-                )
-            } catch {
-                throw .contextWindowUnavailable(
-                    model.provider,
-                    modelName,
-                    String(describing: error)
-                )
-            }
             // Ollama's control surface is the boolean `think` switch. Only an
             // explicit "no reasoning" selection maps onto it; graded effort
             // levels stay unsupported rather than being silently approximated.
@@ -207,11 +308,13 @@ public actor ModelRouter {
                     effort: reasoning?.effort ?? .none
                 )
             }
+            // A server of your own gives its model as much memory as it's told: the agent's window,
+            // or the server's own when it chose none, never the model's whole size unasked.
             return AnyLanguageModelEndpoint.ollama(
                 model: modelName,
                 baseURL: baseURL,
                 temperature: configuration.temperature,
-                context: numContext.map(OllamaContext.given),
+                context: contextWindow.map(OllamaContext.given),
                 think: think
             )
 
@@ -225,7 +328,7 @@ public actor ModelRouter {
                 return AnyLanguageModelEndpoint.system(
                     model: modelName,
                     temperature: configuration.temperature,
-                    contextWindow: await configuration.contextWindow(for: model, agentID: agentID)
+                    contextWindow: window
                 )
             #else
                 throw ModelRouterError.unsupportedProvider(provider.rawValue)

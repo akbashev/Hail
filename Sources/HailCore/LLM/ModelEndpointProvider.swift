@@ -1,21 +1,7 @@
 public import ScopedEffect
 
-/// The complete model configuration selected for one agent turn.
-public struct ModelConfiguration: Sendable, Hashable {
-    public let model: AgentModel
-    public let reasoningEffort: ReasoningEffort?
-
-    public init(
-        model: AgentModel,
-        reasoningEffort: ReasoningEffort? = nil
-    ) {
-        self.model = model
-        self.reasoningEffort = reasoningEffort
-    }
-}
-
-/// The application context needed to select the model configuration for one
-/// turn. Selection is performed again for every turn.
+/// The application context needed to select an agent's models for one turn. Selection is
+/// performed again for every turn.
 public struct ModelSelectionRequest: Sendable {
     public let agentID: AgentID
 
@@ -38,6 +24,11 @@ public struct ModelEndpointRequest: Sendable {
     public let workspace: AgentWorkspace?
     public let executionPolicy: AgentExecutionPolicy
     public let authority: (any Authority)?
+    /// What's known about the model: what the endpoint made for it is to state it takes.
+    public let capabilities: ModelCapabilities
+    /// How many tokens the agent runs the model with, as it chose: none, and it's run with what
+    /// it's given where it runs.
+    public let contextWindow: Int?
 
     public init(
         model: String,
@@ -45,9 +36,13 @@ public struct ModelEndpointRequest: Sendable {
         workspace: AgentWorkspace? = nil,
         executionPolicy: AgentExecutionPolicy,
         authority: (any Authority)?,
-        reasoning: ReasoningEffortSelection? = nil
+        reasoning: ReasoningEffortSelection? = nil,
+        capabilities: ModelCapabilities = .unknown,
+        contextWindow: Int? = nil
     ) {
         self.model = model
+        self.capabilities = capabilities
+        self.contextWindow = contextWindow
         self.reasoning = reasoning
         self.agentID = agentID
         self.workspace = workspace

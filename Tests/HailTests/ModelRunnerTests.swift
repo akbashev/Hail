@@ -23,8 +23,8 @@ struct ModelRunnerTests {
         let mac = await Self.node("runner-mac", store: store, seen: seen, workspace: workspace)
         let linux = await Self.node("runner-linux", store: store, seen: seen, workspace: workspace)
         defer {
-            _ = try? mac.shutdown()
-            _ = try? linux.shutdown()
+            mac.shutDownOffTasks()
+            linux.shutDownOffTasks()
         }
         let nodes = (await VirtualNode(actorSystem: mac, tags: [.foundationModels]), await VirtualNode(actorSystem: linux))
         mac.cluster.join(endpoint: mac.cluster.endpoint)
@@ -64,8 +64,8 @@ struct ModelRunnerTests {
         let linux = await Self.node(
             "slow-linux", store: store, seen: seen, workspace: workspace, timeout: .seconds(1), taking: slow)
         defer {
-            _ = try? mac.shutdown()
-            _ = try? linux.shutdown()
+            mac.shutDownOffTasks()
+            linux.shutDownOffTasks()
         }
         let nodes = (await VirtualNode(actorSystem: mac, tags: [.foundationModels]), await VirtualNode(actorSystem: linux))
         mac.cluster.join(endpoint: mac.cluster.endpoint)
@@ -79,13 +79,76 @@ struct ModelRunnerTests {
         for index in 0..<12 where !answeredAcrossNodes {
             let agentID = AgentID(role: Role("scout"), contextID: AgentContextID("slow-\(index)"))
             let agent = try await linux.agent(agentID)
-            let reply = try await agent.streamResponse(to: "Where are you?", generating: String.self).collect()
+            // The pieces the model adds to its reply come with it, in order, each at its part.
+            var pieces: [Part] = []
+            var indexes: [Int] = []
+            var reply: String?
+            for try await update in agent.streamResponse(to: "Where are you?", generating: String.self) {
+                switch update.event {
+                case .modelOutputAdded(let part, let index, _):
+                    pieces.append(part)
+                    indexes.append(index)
+                case .responseRecorded(let content, _): reply = content
+                default: break
+                }
+            }
             let toolRanOn = try #require(seen.toolNodes.last)
-            #expect(reply.content == "The tool ran on \(toolRanOn).")
+            #expect(reply == "The tool ran on \(toolRanOn).")
+            #expect(pieces == AsksWhere.pieces)
+            #expect(indexes == [1, 1])
             answeredAcrossNodes = toolRanOn == linux.cluster.node
         }
         #expect(answeredAcrossNodes, "No agent was placed without Foundation Models")
         #expect(Set(seen.endpointNodes) == [mac.cluster.node])
+        _ = nodes
+    }
+
+    @Test("an agent is followed from either node, through a turn longer than a call to another node")
+    func anAgentIsFollowedFromEitherNode() async throws {
+        let seen = Seen()
+        let store = MemoryEventStore()
+        let workspace = FileManager.default.temporaryDirectory.appending(path: "model-runner-\(UUID().uuidString)")
+        // A call to another node times out after a second; the model and the tool each take longer.
+        let slow = Duration.milliseconds(1_500)
+        let mac = await Self.node(
+            "follow-mac", store: store, seen: seen, workspace: workspace, timeout: .seconds(1), taking: slow)
+        let linux = await Self.node(
+            "follow-linux", store: store, seen: seen, workspace: workspace, timeout: .seconds(1), taking: slow)
+        defer {
+            mac.shutDownOffTasks()
+            linux.shutDownOffTasks()
+        }
+        let nodes = (await VirtualNode(actorSystem: mac, tags: [.foundationModels]), await VirtualNode(actorSystem: linux))
+        mac.cluster.join(endpoint: mac.cluster.endpoint)
+        linux.cluster.join(endpoint: mac.cluster.endpoint)
+        try await mac.cluster.waitFor(linux.cluster.node, .up, within: .seconds(10))
+        try await Task.sleep(for: .seconds(2))
+
+        // Followed from both nodes, so one of them follows it from the other node, whichever it's on.
+        let agentID = AgentID(role: Role("scout"), contextID: AgentContextID("followed"))
+        let followers = [try await mac.agent(agentID), try await linux.agent(agentID)].map { agent in
+            Task { () -> [String] in
+                var seen: [String] = []
+                for try await activity in agent {
+                    switch activity {
+                    case .turn(.started, _): seen.append("started")
+                    case .turn(.progress(.toolCalled(let call)), _): seen.append("called \(call.name)")
+                    case .turn(.completed, _):
+                        seen.append("completed")
+                        return seen
+                    default: break
+                    }
+                }
+                return seen
+            }
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        let reply: String = try await linux.agent(agentID).respond(to: "Where are you?")
+        let toolRanOn = try #require(seen.toolNodes.last)
+        #expect(reply == "The tool ran on \(toolRanOn).")
+        for follower in followers {
+            #expect(try await follower.value == ["started", "called where", "completed"])
+        }
         _ = nodes
     }
 
@@ -117,7 +180,7 @@ struct ModelRunnerTests {
             },
             authority: { _ in FullAuthority() },
             workspaceProvider: { spawn in AgentWorkspace(rootPath: workspace.appending(path: spawn.workspaceID.rawValue).path) },
-            modelSelectionProvider: { _, _ in ModelConfiguration(model: try AgentModel("system/test")) }
+            modelSelectionProvider: { _, _ in NonEmpty<[Model]>(Model(id: try AgentModel("system/test"), abilities: [.text])) }
         )
     }
 }
@@ -139,6 +202,11 @@ private final class AsksWhere: ModelEndpoint, Sendable {
     let effectiveContextWindow: Int? = 16_384
     let taking: Duration
 
+    /// What it adds to its reply, beside its text: two pieces of audio.
+    static let pieces: [Part] = [
+        .audio(Media(.wav, .data(Data([1, 2, 3])))), .audio(Media(.wav, .data(Data([4, 5])))),
+    ]
+
     init(taking: Duration) {
         self.taking = taking
     }
@@ -158,6 +226,7 @@ private final class AsksWhere: ModelEndpoint, Sendable {
                             reply: reply)))
                 if let answered = await answer.first(where: { _ in true }) {
                     try? await Task.sleep(for: taking)
+                    for piece in Self.pieces { continuation.yield(.added(piece, at: 1)) }
                     continuation.yield(
                         .generated(try! Output(GeneratedContent("The tool ran on \(answered.result.output.textRepresentation)."))))
                 }

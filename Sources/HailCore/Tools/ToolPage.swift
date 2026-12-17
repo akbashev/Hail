@@ -60,6 +60,15 @@ public enum ToolPageUnavailable: Error, Sendable, Equatable {
 /// The host's pages: opens an address as the place is now.
 public protocol ToolPages: Sendable {
     func open(_ address: ToolPageAddress) async throws(ToolPageUnavailable) -> ToolPage
+
+    /// Where the tool called `name` is: the page that links it, for a tool the model calls that
+    /// it isn't shown now. None when the host has no such tool.
+    func page(linking name: String) async -> ToolPageAddress?
+}
+
+extension ToolPages {
+    /// A host whose tools are found only by going to their pages.
+    public func page(linking name: String) async -> ToolPageAddress? { nil }
 }
 
 /// A host with no pages.
@@ -143,6 +152,14 @@ public struct CombinedToolPages: ToolPages {
             }
         }
         throw .gone
+    }
+
+    /// The first that has the tool says where it is.
+    public func page(linking name: String) async -> ToolPageAddress? {
+        for pages in pages {
+            if let address = await pages.page(linking: name) { return address }
+        }
+        return nil
     }
 }
 

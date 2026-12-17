@@ -74,8 +74,10 @@ extension Progressive where Self == Bytes {
     public static func bytes(of mediaType: MediaType) -> Bytes { Bytes(mediaType: mediaType) }
 }
 
-/// A message to an agent: what's said about it, and what it is, given at once or as it comes.
-public struct Message: Sendable, Identifiable {
+/// An input to an agent, as whoever gives it has it: what's said about it, and what it is, given at
+/// once or as it comes. It goes to the agent as a message's frames, and what the agent takes of it,
+/// once it's whole, is the input its history keeps.
+public struct Input: Sendable, Identifiable {
     /// What its giver calls it: given again under the same id, it isn't answered twice.
     public let id: InputID
     public let header: Header

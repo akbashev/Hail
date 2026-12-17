@@ -38,9 +38,9 @@ extension Agent {
         generating type: Output.Type = Output.self
     ) -> ResponseStream<Output>
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        let one = AsyncThrowingStream<HailCore.Message, any Error> { continuation in
+        let one = AsyncThrowingStream<HailCore.Input, any Error> { continuation in
             do {
-                continuation.yield(try HailCore.Message(id: id, input))
+                continuation.yield(try HailCore.Input(id: id, input))
                 continuation.finish()
             } catch {
                 continuation.finish(throwing: error)
@@ -59,10 +59,10 @@ extension Agent {
         Inputs.Element: ContentRepresentable,
         Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
     {
-        let messages = AsyncThrowingStream<HailCore.Message, any Error> { continuation in
+        let whole = AsyncThrowingStream<HailCore.Input, any Error> { continuation in
             let work = Task {
                 do {
-                    for try await input in inputs { continuation.yield(try HailCore.Message(input)) }
+                    for try await input in inputs { continuation.yield(try HailCore.Input(input)) }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -70,25 +70,25 @@ extension Agent {
             }
             continuation.onTermination = { _ in work.cancel() }
         }
-        return streamResponse(to: messages, generating: type)
+        return streamResponse(to: whole, generating: type)
     }
 
-    /// Its response to `messages`, as they come and as it's made: a stream each way. Each message
-    /// is given to it in frames, as a WebSocket's are: it starts, saying what it is; its chunks
-    /// follow, all at once or as they come; and it ends. A message given at once is given in its
-    /// place among the others; one whose chunks keep coming, such as someone speaking, is given
-    /// beside them, so several can arrive at the same time. Once whole, a message opens a turn, or
+    /// Its response to `inputs`, as they come and as it's made: a stream each way. Each input is
+    /// given to it as a message's frames, as a WebSocket's are: it starts, saying what it is; its
+    /// chunks follow, all at once or as they come; and it ends. An input given at once is given in
+    /// its place among the others; one whose chunks keep coming, such as someone speaking, is given
+    /// beside them, so several can arrive at the same time. Once whole, an input opens a turn, or
     /// joins the one running for this stream, and every update of every turn comes back, each with
     /// its turn. One given again under the same id isn't answered twice.
     ///
-    /// The stream ends once `messages` has ended, all of it is answered and the agent is idle
-    /// again; a reader that stops reading, or lets go of the stream, stops the turn that's running.
-    public nonisolated func streamResponse<Messages: AsyncSequence & Sendable, Output>(
-        to messages: Messages,
+    /// The stream ends once `inputs` has ended, all of it is answered and the agent is idle again;
+    /// a reader that stops reading, or lets go of the stream, stops the turn that's running.
+    public nonisolated func streamResponse<Inputs: AsyncSequence & Sendable, Output>(
+        to inputs: Inputs,
         generating type: Output.Type = Output.self
     ) -> ResponseStream<Output>
     where
-        Messages.Element == HailCore.Message,
+        Inputs.Element == HailCore.Input,
         Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
     {
         let agent = self
@@ -117,21 +117,21 @@ extension Agent {
                 }
                 if case .taken(let turn) = receipt { turns.sent(turn) }
             }
-            // The stream's task: it gives the agent each message's frames, then waits until the
+            // The stream's task: it gives the agent each input's frames, then waits until the
             // agent is idle after the turns they went into. Stopped, it stops the turns.
             let task = Task {
                 do {
                     try await withThrowingTaskGroup(of: Void.self) { flowing in
-                        for try await message in messages {
-                            try await give(.start(message.header), message.id)
-                            switch message.body {
+                        for try await input in inputs {
+                            try await give(.start(input.header), input.id)
+                            switch input.body {
                             case .whole(let data):
-                                try await give(.chunk(data), message.id)
-                                try await give(.end, message.id)
+                                try await give(.chunk(data), input.id)
+                                try await give(.end, input.id)
                             case .flowing(let chunks):
                                 flowing.addTask {
-                                    for try await chunk in chunks() { try await give(.chunk(chunk), message.id) }
-                                    try await give(.end, message.id)
+                                    for try await chunk in chunks() { try await give(.chunk(chunk), input.id) }
+                                    try await give(.end, input.id)
                                 }
                             }
                         }
@@ -163,7 +163,7 @@ extension Agent {
         return ResponseStream(updates: updates, latest: latest)
     }
 
-    /// The turns a stream's messages went into: which the agent took them in, which it's idle
+    /// The turns a stream's inputs went into: which the agent took them in, which it's idle
     /// after, and who waits for one to be over.
     final class Turns: Sendable {
         private struct State {

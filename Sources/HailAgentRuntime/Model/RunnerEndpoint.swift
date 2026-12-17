@@ -279,8 +279,8 @@ package struct RunnerTalking: Sendable {
     let agentID: AgentID
     let actorSystem: ClusterSystem
 
-    /// `text` said aloud as it arrives, each sentence once it ends: the audio, a piece at a time.
-    func speak(_ text: AsyncStream<String>) -> AsyncThrowingStream<Media<AudioFormat>, any Error> {
+    /// `text` said aloud as it arrives, each sentence once it ends: its audio, in frames.
+    func speak(_ text: AsyncStream<String>) -> AsyncThrowingStream<Frame, any Error> {
         let (runner, model, agentID, system) = (runner, model, agentID, actorSystem)
         let (events, event) = AsyncStream.makeStream(of: ModelEvent<String>.self)
         let (endings, ending) = AsyncStream.makeStream(of: ModelRequestEnding.self, bufferingPolicy: .bufferingNewest(1))
@@ -305,7 +305,7 @@ package struct RunnerTalking: Sendable {
                 }
                 for await event in events {
                     switch event {
-                    case .added(.audio(let piece), _): continuation.yield(piece)
+                    case .added(let frame, _): continuation.yield(frame)
                     case .failed(let error):
                         writing.cancel()
                         ended.cancel()

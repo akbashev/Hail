@@ -79,14 +79,14 @@ struct ModelRunnerTests {
         for index in 0..<12 where !answeredAcrossNodes {
             let agentID = AgentID(role: Role("scout"), contextID: AgentContextID("slow-\(index)"))
             let agent = try await linux.agent(agentID)
-            // The pieces the model adds to its reply come with it, in order, each at its part.
-            var pieces: [Part] = []
+            // What the model adds to its reply comes with it, frame by frame, in order, at its part.
+            var pieces: [Frame] = []
             var indexes: [Int] = []
             var reply: String?
             for try await update in agent.streamResponse(to: "Where are you?", generating: String.self) {
                 switch update.event {
-                case .modelOutputAdded(let part, let index, _):
-                    pieces.append(part)
+                case .modelOutputAdded(let frame, let index, _):
+                    pieces.append(frame)
                     indexes.append(index)
                 case .responseRecorded(let content, _): reply = content
                 default: break
@@ -95,7 +95,7 @@ struct ModelRunnerTests {
             let toolRanOn = try #require(seen.toolNodes.last)
             #expect(reply == "The tool ran on \(toolRanOn).")
             #expect(pieces == AsksWhere.pieces)
-            #expect(indexes == [1, 1])
+            #expect(indexes == [1, 1, 1, 1])
             answeredAcrossNodes = toolRanOn == linux.cluster.node
         }
         #expect(answeredAcrossNodes, "No agent was placed without Foundation Models")
@@ -203,8 +203,8 @@ private final class AsksWhere: ModelEndpoint, Sendable {
     let taking: Duration
 
     /// What it adds to its reply, beside its text: two pieces of audio.
-    static let pieces: [Part] = [
-        .audio(Media(.wav, .data(Data([1, 2, 3])))), .audio(Media(.wav, .data(Data([4, 5])))),
+    static let pieces: [Frame] = [
+        .start(Header(MediaType(rawValue: "audio/wav"))), .chunk(Data([1, 2, 3])), .chunk(Data([4, 5])), .end,
     ]
 
     init(taking: Duration) {

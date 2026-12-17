@@ -48,11 +48,12 @@ struct TalkingThroughRunnerTests {
         writing.yield("It's sunny. The high")
         writing.yield(" is four degrees.")
         writing.finish()
-        var pieces: [Media<AudioFormat>] = []
-        for try await piece in talking.speak(text) { pieces.append(piece) }
+        var sound: [Frame] = []
+        for try await frame in talking.speak(text) { sound.append(frame) }
 
-        let format = AudioFormat.pcm16(sampleRate: try HailCore.SampleRate(24_000), channels: try Channels(1))
-        #expect(pieces == Array(repeating: Media(format, .data(Data([0, 0, 0xFF, 0x7F]))), count: 2))
+        // Its sound starts once, saying what it is; a chunk for each sentence; and it ends.
+        let chunk = Frame.chunk(Data([0, 0, 0xFF, 0x7F]))
+        #expect(sound == [.start(Header(MediaType(rawValue: "audio/pcm;rate=24000"))), chunk, chunk, .end])
         #expect(talks.said == ["It's sunny.", "The high is four degrees."])
         _ = node
     }

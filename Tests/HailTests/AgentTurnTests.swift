@@ -154,7 +154,7 @@ struct AgentTurnTests {
             model.holdNext()
             let received = Received()
             let opener = AgentConnection<String>(actorSystem: system) { received.add($0) }
-            let turn = try Self.turn(of: try await agent.receive(.content(try Content("Find me a flight")), id: id, through: opener))
+            let turn = try Self.turn(of: try await agent.receive(whole: try Content("Find me a flight"), id: id, through: opener))
             try await model.until { $0 == 1 }
 
             // Someone else with the same id doesn't take the turn over.
@@ -180,7 +180,7 @@ struct AgentTurnTests {
             let id = InputID(rawValue: "message-1")
             model.holdNext()
             let gone = AgentConnection<String>(actorSystem: system) { _ in }
-            let stopped = try Self.turn(of: try await agent.receive(.content(try Content("Find me a flight")), id: id, through: gone))
+            let stopped = try Self.turn(of: try await agent.receive(whole: try Content("Find me a flight"), id: id, through: gone))
             try await model.until { $0 == 1 }
             try await agent.stop(stopped)
             try await Self.until(within: .seconds(5)) { try await !agent.isWorking }
@@ -219,7 +219,7 @@ struct AgentTurnTests {
         try await withAgent(model: model) { agent, system in
             let id = InputID(rawValue: "message-1")
             let gone = AgentConnection<String>(actorSystem: system) { _ in throw Gone() }
-            let lost = try Self.turn(of: try await agent.receive(.content(try Content("Find me a flight")), id: id, through: gone))
+            let lost = try Self.turn(of: try await agent.receive(whole: try Content("Find me a flight"), id: id, through: gone))
             try await Self.until(within: .seconds(5)) { try await !agent.isWorking }
             let history = try await agent.history()
             #expect(history.closed.map(\.id) == [lost])
@@ -240,7 +240,7 @@ struct AgentTurnTests {
                 try await Task.sleep(for: .milliseconds(100))
                 received.add(update)
             }
-            _ = try await agent.receive(.content(try Content("Write it out")), id: InputID(), through: slow)
+            _ = try await agent.receive(whole: try Content("Write it out"), id: InputID(), through: slow)
             try await Self.until(within: .seconds(10)) {
                 received.updates.contains { if case .runCompleted = $0.event { true } else { false } }
             }
@@ -488,5 +488,18 @@ final class Writes: ModelEndpoint, Sendable {
             continuation.finish()
             continuation.onTermination = { _ in writes.took.withLock { $0 = ContinuousClock.now - started } }
         }
+    }
+}
+
+extension Agent {
+    /// `content`, a whole message, given through `connection` in its frames: what became of it.
+    nonisolated func receive<Output>(whole content: Content, id: InputID, through connection: AgentConnection<Output>) async throws
+        -> Receipt
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        let message = try HailCore.Message(id: id, content)
+        guard case .whole(let data) = message.body else { preconditionFailure("A message given at once is whole.") }
+        _ = try await receive(.start(message.header), id: id, through: connection)
+        _ = try await receive(.chunk(data), id: id, through: connection)
+        return try await receive(.end, id: id, through: connection)
     }
 }

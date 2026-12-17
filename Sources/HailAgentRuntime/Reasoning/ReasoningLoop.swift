@@ -175,8 +175,8 @@ enum TurnReducer {
             guard let partial = try? Output.PartiallyGenerated(content) else { return [] }
             return [.modelOutputPartialUpdated(content: partial, at: timestamp)]
 
-        case .added(let part, let index):
-            return [.modelOutputAdded(part: part, index: index, at: timestamp)]
+        case .added(let frame, let index):
+            return [.modelOutputAdded(frame, index: index, at: timestamp)]
 
         case .usage, .contextUsage, .toolRound:
             return []

@@ -473,7 +473,7 @@ enum RunningModel {
                     switch event {
                     case .activity(let activity): try await connection.activity(activity)
                     case .partialUpdated(let content): try await connection.partial(content)
-                    case .added(let part, let index): try await connection.added(part, at: index)
+                    case .added(let frame, let index): try await connection.added(frame, at: index)
                     case .toolRound(let round): try await connection.toolRound(round)
                     case .usage(let usage): try await connection.usage(usage)
                     case .contextUsage(let usage): try await connection.contextUsage(usage)
@@ -562,9 +562,20 @@ enum RunningModel {
             do {
                 // Said sentence by sentence, as any-speech-model does with text that's still arriving.
                 let talking = try await system.agentRuntime.localTalking(for: model, agentID: agentID)
+                // Its sound starts once, saying what it is, as it first has some; sound at another
+                // rate is another's start.
+                var format: AudioFormat?
                 for try await chunk in SpeechSynthesisSession(model: talking).speak(text) {
-                    try await connection.added(.audio(try Media(chunk)), at: 0)
+                    let piece = try Media<AudioFormat>(chunk)
+                    guard let data = piece.source.data else { continue }
+                    if format != piece.format {
+                        if format != nil { try await connection.added(.end, at: 0) }
+                        try await connection.added(.start(Header(MediaType(piece.format))), at: 0)
+                        format = piece.format
+                    }
+                    try await connection.added(.chunk(data), at: 0)
                 }
+                if format != nil { try await connection.added(.end, at: 0) }
             } catch is CancellationError {
                 return
             } catch {

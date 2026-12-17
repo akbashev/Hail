@@ -24,13 +24,15 @@ struct SpokenAnswerTests {
             var texts: [String] = []
             var pieces = 0
             var piecesBeforeAnswer = 0
+            var sound: [Frame] = []
             var answer: Spoken?
             for try await update in agent.streamResponse(to: "What's the weather?", generating: Spoken.self) {
                 switch update.event {
                 case .modelOutputPartialUpdated(let text, _): texts.append(text)
-                case .modelOutputAdded(.audio, let index, _):
+                case .modelOutputAdded(let frame, let index, _):
                     #expect(index == 1)
-                    pieces += 1
+                    sound.append(frame)
+                    if case .chunk = frame { pieces += 1 }
                 case .responseRecorded(let spoken, _):
                     answer = spoken
                     piecesBeforeAnswer = pieces
@@ -44,6 +46,10 @@ struct SpokenAnswerTests {
             // Each sentence was said, and all of it before the answer was given whole.
             #expect(talks.said == ["It's sunny.", "The high is four degrees."])
             #expect(pieces == 2 && piecesBeforeAnswer == 2)
+            // Its sound says what it is once, as it starts, and ends.
+            #expect(sound.first == .start(Header(MediaType(rawValue: "audio/pcm;rate=24000"))))
+            #expect(sound.last == .end)
+            #expect(sound.count == 4)
             // The history keeps the text.
             let history = try await agent.history()
             #expect(history.closed.map(\.outcome) .count == 1)

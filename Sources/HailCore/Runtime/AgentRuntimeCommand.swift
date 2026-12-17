@@ -67,10 +67,11 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable
     /// value; the final typed result arrives separately as
     /// ``responseRecorded(content:at:)``.
     case modelOutputPartialUpdated(content: Output.PartiallyGenerated, at: Date)
-    /// A piece that adds to the model's output, such as the next piece of its audio: it comes
-    /// after the pieces before it at `index`, the part of the output it belongs to, and replaces
-    /// nothing. Pieces pass through to the caller, and aren't kept in the agent's history.
-    case modelOutputAdded(part: Part, index: Int, at: Date)
+    /// A frame of something that comes beside the output's value, such as its audio, as what's
+    /// given to an agent comes in frames: at `index`, the part of the output it is, it starts,
+    /// saying what it is; its chunks follow, each adding to those before; and it ends. It passes
+    /// through to the caller, and isn't kept in the agent's history.
+    case modelOutputAdded(Frame, index: Int, at: Date)
     case modelOutputGenerated(content: Output, at: Date)
     case toolRequested(toolCall: ToolCall, at: Date)
     case toolCompleted(result: ToolResult, at: Date)

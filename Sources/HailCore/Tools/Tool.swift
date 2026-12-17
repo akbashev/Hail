@@ -228,6 +228,11 @@ public struct ToolGroup: ToolPages {
         return ToolPage(.text(description), links: tools)
     }
 
+    /// Its own page, for one of its tools.
+    public func page(linking name: String) async -> ToolPageAddress? {
+        tools.contains { $0.name == name } ? address : nil
+    }
+
     /// Up to and including the first full stop that ends a sentence, or all of it.
     static func firstSentence(of text: String) -> String {
         guard let end = text.firstRange(of: ". ") else { return text }

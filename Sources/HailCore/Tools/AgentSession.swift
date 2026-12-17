@@ -49,7 +49,8 @@ public struct TurnTools: Sendable {
 /// with links, opens on top of the page whose tool was called. Calling a tool of a page further
 /// down ends the pages above it, as code goes on in the caller once a function returns: calling a
 /// root tool ends them all, and landing on a page already open goes back to it. A call still
-/// working is a page too. Answering ends none of them: the next turn begins where the last one
+/// working is a page too. A tool the model calls that it isn't shown, the host may still have on a
+/// page: that page opens, and the call is made there. Answering ends none of them: the next turn begins where the last one
 /// left off.
 public struct AgentSession: ~Copyable, Sendable {
     private var tools: [String: AnyTool] = [:]
@@ -237,6 +238,18 @@ public struct AgentSession: ~Copyable, Sendable {
             let level = frames.lastIndex(where: { $0.read { $0.tools.contains { $0.name == call.name } } ?? false })
         else {
             guard let tool = tools[call.name] else {
+                // Not shown now, the host may still have it, on a page: called there, as if the
+                // model had gone to the page first.
+                if let address = await pages.page(linking: call.name), let page = try? await pages.open(address),
+                    let link = page.links.first(where: { $0.name == call.name })
+                {
+                    let ended = await open(
+                        Scope(
+                            origin: nil, address: address, running: nil, offered: [],
+                            links: page.links.map { AnyTool($0) }),
+                        keeping: 0)
+                    return try await start(call, AnyTool(link), keeping: 1, ended: ended)
+                }
                 let unknown = unknown(call.name)
                 return ToolExecution(result: result(call, .text("Error: " + unknown), failed: .rejected("\(unknown)")))
             }

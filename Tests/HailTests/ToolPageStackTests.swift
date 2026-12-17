@@ -91,6 +91,32 @@ struct PageStackTests {
         #expect(Set(session.schemas().map(\.name)).isSuperset(of: ["counter_add", "counter_reset"]))
     }
 
+    @Test(
+        "a tool of a group is called by name without going to its page first: its page opens, and it's called there; a name no one has is still no tool"
+    )
+    func aToolNotShownIsCalledOnItsPage() async throws {
+        var session = AgentSession()
+        session.offer(
+            TurnTools(
+                tools: [OfferedTool(name: "alone")],
+                groups: [
+                    ToolGroup(
+                        name: "counter", description: "Counts cups. Add one for each cup.",
+                        tools: [OfferedTool(name: "counter_add"), OfferedTool(name: "counter_reset")])
+                ]))
+        // It isn't shown: only the group's link is.
+        #expect(session.schemas().map(\.name).sorted() == ["alone", "counter"])
+        let added = try await call(&session, "1", "counter_add")
+        #expect(added.result.output.textRepresentation == "did counter_add")
+        #expect(added.result.failureKind == nil)
+        // Its page is open now, so the rest of the group is shown.
+        #expect(Set(session.schemas().map(\.name)).isSuperset(of: ["counter_add", "counter_reset"]))
+
+        let missing = try await call(&session, "2", "counter_multiply")
+        #expect(missing.result.failureKind != nil)
+        #expect(missing.result.output.textRepresentation.contains("There's no tool `counter_multiply`"))
+    }
+
     @Test("a call that lands on a page keeps what it did and the address, and shows the page now")
     func landingKeepsTheAddress() async throws {
         var session = session(Places())

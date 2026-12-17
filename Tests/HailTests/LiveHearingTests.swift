@@ -75,6 +75,68 @@ struct LiveHearingTests {
     }
 }
 
+extension LiveHearingTests {
+    @Test("what's said about a message is read in front of it, spoken or typed alike, while both arrive at once")
+    func aMessageComesWithWhatsSaidAboutIt() async throws {
+        let store = MemoryEventStore()
+        let workspace = FileManager.default.temporaryDirectory.appending(path: "live-\(UUID().uuidString)")
+        let runtime = try AgentRuntimePlugin(
+            maxToolRounds: 5,
+            routerConfiguration: try ModelRouterConfiguration(temperature: 0.7),
+            modelEndpointProvider: { _, _ -> (any ModelEndpoint)? in AnswersWhatItsTold() },
+            speechModelProvider: { _, _, _ in HearsAsItsSaid() },
+            authority: { _ in FullAuthority() },
+            workspaceProvider: { spawn in AgentWorkspace(rootPath: workspace.appending(path: spawn.workspaceID.rawValue).path) },
+            modelSelectionProvider: { _, _ in
+                NonEmpty<[Model]>(
+                    Model(id: try AgentModel("test/answers"), abilities: [.text]),
+                    Model(id: try AgentModel("openai/hears"), abilities: [.hear]))
+            })
+        let system = await ClusterSystem("live") {
+            $0.bindPort = Int.random(in: 30_000...40_000)
+            $0.autoLeaderElection = .lowestReachable(minNumberOfMembers: 1)
+            $0.plugins.install(plugin: ClusterSingletonPlugin())
+            $0.plugins.install(plugin: ClusterJournalPlugin(factory: { _ in store }))
+            $0.plugins.install(plugin: ClusterVirtualActorsPlugin.configuring(&$0))
+            $0.plugins.install(plugin: runtime)
+        }
+        defer { system.shutDownOffTasks() }
+        let node = await VirtualNode(actorSystem: system)
+        system.cluster.join(endpoint: system.cluster.endpoint)
+        try await system.cluster.joined(within: .seconds(30))
+        let agent = try await system.agent(
+            AgentID(role: Role("planner"), contextID: AgentContextID("live-\(UUID().uuidString)")))
+
+        // Ann speaks, and Bob types while she does: each message says who it's from.
+        let rate = try AnySpeechModel.SampleRate(hertz: 16_000)
+        let stretch = try #require(try Media<AudioFormat>(AudioChunk(samples: [0.1, 0.2], sampleRate: rate)).source.data)
+        let (sound, speaking) = AsyncStream.makeStream(of: Data.self)
+        let ann = GeneratedContent(properties: ["from": "Ann"])
+        let bob = GeneratedContent(properties: ["from": "Bob"])
+        let (messages, giving) = AsyncStream.makeStream(of: HailCore.Message.self)
+        giving.yield(HailCore.Message(about: ann, .bytes(of: MediaType(rawValue: "audio/pcm;rate=16000")), sound))
+        speaking.yield(stretch)
+        giving.yield(try HailCore.Message(about: bob, "And the time?"))
+        speaking.yield(stretch)
+        speaking.finish()
+        giving.finish()
+
+        var received: [Content] = []
+        for try await update in agent.streamResponse(to: messages, generating: String.self) {
+            if case .received(let input, _) = update.event { received.append(input.content) }
+        }
+
+        // Each as one input, once it's whole: what's said about it, then what was said.
+        let spoken = Content(.structured(ann)).appending(try Content("What's the weather?"))
+        let typed = Content(.structured(bob)).appending(try Content("And the time?"))
+        #expect(Set(received.map(\.asText)) == Set([spoken, typed].map(\.asText)))
+        #expect(received.count == 2)
+        #expect(received.contains(spoken))
+        #expect(received.contains(typed))
+        _ = node
+    }
+}
+
 /// A model that hears "What's" in the first stretch of audio, and that all that was said is
 /// "What's the weather?" in the second.
 private struct HearsAsItsSaid: LiveSpeechTranscriptionModel {

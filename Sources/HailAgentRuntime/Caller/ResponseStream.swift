@@ -38,97 +38,108 @@ extension Agent {
         generating type: Output.Type = Output.self
     ) -> ResponseStream<Output>
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        let one = AsyncStream<Input> { continuation in
-            continuation.yield(input)
-            continuation.finish()
+        let one = AsyncThrowingStream<HailCore.Message, any Error> { continuation in
+            do {
+                continuation.yield(try HailCore.Message(id: id, input))
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
         }
-        return stream(to: one, generating: type) { _ in id }
+        return streamResponse(to: one, generating: type)
     }
 
-    /// Its response to `inputs`, each under its own id: one given again, as when whoever feeds the
-    /// stream starts over, isn't answered twice.
+    /// Its response to `inputs`, each anything that can be said to it, as they come: each a message
+    /// given at once.
     public nonisolated func streamResponse<Inputs: AsyncSequence & Sendable, Output>(
         to inputs: Inputs,
         generating type: Output.Type = Output.self
     ) -> ResponseStream<Output>
     where
-        Inputs.Element: FrameRepresentable & Identifiable,
-        Inputs.Element.ID == InputID,
+        Inputs.Element: ContentRepresentable,
         Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
     {
-        stream(to: inputs, generating: type) { $0.id }
+        let messages = AsyncThrowingStream<HailCore.Message, any Error> { continuation in
+            let work = Task {
+                do {
+                    for try await input in inputs { continuation.yield(try HailCore.Message(input)) }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in work.cancel() }
+        }
+        return streamResponse(to: messages, generating: type)
     }
 
-    /// Its response to `inputs`, as they come and as it's made: a stream each way. Each input opens
-    /// a turn, or joins the one running for this stream, and every update of every turn comes back,
-    /// each with its turn. The stream ends once `inputs` has ended, all of it is answered and the
-    /// agent is idle again; a reader that stops reading, or lets go of the stream, stops the turn
-    /// that's running.
-    public nonisolated func streamResponse<Inputs: AsyncSequence & Sendable, Output>(
-        to inputs: Inputs,
+    /// Its response to `messages`, as they come and as it's made: a stream each way. Each message
+    /// is given to it in frames, as a WebSocket's are: it starts, saying what it is; its chunks
+    /// follow, all at once or as they come; and it ends. A message given at once is given in its
+    /// place among the others; one whose chunks keep coming, such as someone speaking, is given
+    /// beside them, so several can arrive at the same time. Once whole, a message opens a turn, or
+    /// joins the one running for this stream, and every update of every turn comes back, each with
+    /// its turn. One given again under the same id isn't answered twice.
+    ///
+    /// The stream ends once `messages` has ended, all of it is answered and the agent is idle
+    /// again; a reader that stops reading, or lets go of the stream, stops the turn that's running.
+    public nonisolated func streamResponse<Messages: AsyncSequence & Sendable, Output>(
+        to messages: Messages,
         generating type: Output.Type = Output.self
     ) -> ResponseStream<Output>
     where
-        Inputs.Element: FrameRepresentable,
-        Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
-    {
-        stream(to: inputs, generating: type) { _ in InputID() }
-    }
-
-    /// The stream behind every form: each input given to the agent as its frame, under the id `id`
-    /// says it has.
-    private nonisolated func stream<Inputs: AsyncSequence & Sendable, Output>(
-        to inputs: Inputs,
-        generating type: Output.Type,
-        id: @escaping @Sendable (Inputs.Element) -> InputID
-    ) -> ResponseStream<Output>
-    where
-        Inputs.Element: FrameRepresentable,
+        Messages.Element == HailCore.Message,
         Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable
     {
         let agent = self
         let latest = ResponseStream<Output>.Latest()
         let updates = AsyncThrowingStream<AgentRunUpdate<Output>, any Error> { continuation in
-            let (idles, idle) = AsyncStream.makeStream(of: TurnID.self)
+            let turns = Turns()
             // The caller's inbox, on its node: what the agent sends arrives here, and goes on to
             // whoever reads the stream.
             let connection = AgentConnection<Output>(actorSystem: agent.actorSystem) { update in
                 continuation.yield(update)
                 switch update.event {
                 case .responseRecorded(let content, _): latest.set(Response(content: content, turn: update.turn))
-                case .idle: idle.yield(update.turn)
+                case .idle: turns.ended(update.turn)
                 case .runFailed(let error, _): continuation.finish(throwing: error)
                 default: break
                 }
             }
-            // The stream's one task: it gives the agent each input, in order, then waits until the
-            // agent is idle after the turns they went into. An input for a turn that's ending is
-            // held here until the agent is idle after it, and given again. Stopped, it stops the
-            // turns.
-            let opened = OpenedTurns()
+            // One frame of the message `id`, given to the agent: one for a turn that's ending is
+            // held here until the agent is idle after it, and given again.
+            let give: @Sendable (Frame, InputID) async throws -> Void = { frame, id in
+                var receipt = try await agent.receive(frame, id: id, through: connection)
+                while case .later(let ending) = receipt {
+                    await turns.over(ending)
+                    try Task.checkCancellation()
+                    receipt = try await agent.receive(frame, id: id, through: connection)
+                }
+                if case .taken(let turn) = receipt { turns.sent(turn) }
+            }
+            // The stream's task: it gives the agent each message's frames, then waits until the
+            // agent is idle after the turns they went into. Stopped, it stops the turns.
             let task = Task {
-                var sent: Set<TurnID> = []
-                var over: Set<TurnID> = []
-                var idling = idles.makeAsyncIterator()
                 do {
-                    for try await input in inputs {
-                        let id = id(input)
-                        // Its frame is what's sent: that crosses to the agent, whatever gave it.
-                        let input = try input.frame
-                        var receipt = try await agent.receive(input, id: id, through: connection)
-                        while case .later(let ending) = receipt {
-                            while !over.contains(ending), let turn = await idling.next() { over.insert(turn) }
-                            try Task.checkCancellation()
-                            receipt = try await agent.receive(input, id: id, through: connection)
+                    try await withThrowingTaskGroup(of: Void.self) { flowing in
+                        for try await message in messages {
+                            try await give(.start(message.header), message.id)
+                            switch message.body {
+                            case .whole(let data):
+                                try await give(.chunk(data), message.id)
+                                try await give(.end, message.id)
+                            case .flowing(let chunks):
+                                flowing.addTask {
+                                    for try await chunk in chunks() { try await give(.chunk(chunk), message.id) }
+                                    try await give(.end, message.id)
+                                }
+                            }
                         }
-                        if case .taken(let turn) = receipt {
-                            sent.insert(turn)
-                            opened.add(turn)
-                        }
+                        try await flowing.waitForAll()
                     }
-                    // All of it is said: what was arriving in pieces has ended.
+                    // All of it is said: what never became whole is let go.
                     try await agent.saidAll(through: connection)
-                    while !sent.isSubset(of: over), let turn = await idling.next() { over.insert(turn) }
+                    await turns.allOver()
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -138,12 +149,13 @@ extension Agent {
             }
             continuation.onTermination = { termination in
                 task.cancel()
+                turns.stopWaiting()
                 // Its reader stopped reading: the turns it opened stop, told from a task of their
                 // own, as the stream's is cancelled. One that ended, answered or failed, stops nothing.
                 guard case .cancelled = termination else { return }
                 Task {
                     try? await agent.saidAll(through: connection)
-                    for turn in opened.turns { try? await agent.stop(turn) }
+                    for turn in turns.opened { try? await agent.stop(turn) }
                     withExtendedLifetime(connection) {}
                 }
             }
@@ -151,11 +163,61 @@ extension Agent {
         return ResponseStream(updates: updates, latest: latest)
     }
 
-    /// The turns a stream's inputs went into, for stopping them when its reader stops reading.
-    final class OpenedTurns: Sendable {
-        private let opened = Mutex<Set<TurnID>>([])
-        func add(_ turn: TurnID) { opened.withLock { _ = $0.insert(turn) } }
-        var turns: Set<TurnID> { opened.withLock { $0 } }
+    /// The turns a stream's messages went into: which the agent took them in, which it's idle
+    /// after, and who waits for one to be over.
+    final class Turns: Sendable {
+        private struct State {
+            var sent: Set<TurnID> = []
+            var over: Set<TurnID> = []
+            var stopped = false
+            var waiting: [(isOver: @Sendable (Set<TurnID>, Set<TurnID>) -> Bool, resume: CheckedContinuation<Void, Never>)] = []
+        }
+
+        private let state = Mutex(State())
+
+        /// The turns taken so far, for stopping them when the stream's reader stops reading.
+        var opened: Set<TurnID> { state.withLock { $0.sent } }
+
+        func sent(_ turn: TurnID) { state.withLock { _ = $0.sent.insert(turn) } }
+
+        /// The agent is idle after `turn`.
+        func ended(_ turn: TurnID) {
+            let ready = state.withLock { state in
+                state.over.insert(turn)
+                let (sent, over) = (state.sent, state.over)
+                let ready = state.waiting.filter { $0.isOver(sent, over) }
+                state.waiting.removeAll { $0.isOver(sent, over) }
+                return ready
+            }
+            for waiter in ready { waiter.resume.resume() }
+        }
+
+        /// Nothing waits any more: the stream is over.
+        func stopWaiting() {
+            let waiting = state.withLock { state in
+                state.stopped = true
+                defer { state.waiting = [] }
+                return state.waiting
+            }
+            for waiter in waiting { waiter.resume.resume() }
+        }
+
+        /// Returns once the agent is idle after `turn`.
+        func over(_ turn: TurnID) async { await wait { _, over in over.contains(turn) } }
+
+        /// Returns once the agent is idle after every turn taken.
+        func allOver() async { await wait { sent, over in sent.isSubset(of: over) } }
+
+        private func wait(until isOver: @escaping @Sendable (Set<TurnID>, Set<TurnID>) -> Bool) async {
+            await withCheckedContinuation { continuation in
+                let already = state.withLock { state in
+                    if state.stopped || isOver(state.sent, state.over) { return true }
+                    state.waiting.append((isOver, continuation))
+                    return false
+                }
+                if already { continuation.resume() }
+            }
+        }
     }
 
     /// What a response comes to: the reply, and the turn that gave it.

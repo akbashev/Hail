@@ -2,7 +2,7 @@ import HailCore
 import Logging
 
 /// Says an answer aloud while it's written: what's new of the text goes to the agent's model that
-/// talks as it comes, and each piece of audio it makes is given on. An answer that can't be said
+/// talks as it comes, and each frame of the audio it makes is given on. An answer that can't be said
 /// stays as written.
 actor Speaking {
     private let writing: AsyncStream<String>.Continuation
@@ -12,13 +12,13 @@ actor Speaking {
 
     init(
         talking: RunnerTalking, logger: Logger,
-        say: @escaping @Sendable (_ piece: Media<AudioFormat>) async throws -> Void
+        say: @escaping @Sendable (_ frame: Frame) async throws -> Void
     ) {
         let (text, writing) = AsyncStream.makeStream(of: String.self)
         self.writing = writing
         work = Task {
             do {
-                for try await piece in talking.speak(text) { try await say(piece) }
+                for try await frame in talking.speak(text) { try await say(frame) }
             } catch is CancellationError {
             } catch {
                 logger.warning("An answer couldn't be said aloud", metadata: ["error": "\(error)"])

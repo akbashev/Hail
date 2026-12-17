@@ -153,9 +153,10 @@ where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Sendabl
     /// The reply so far, whole: each one replaces the one before.
     case partialUpdated(GeneratedContent)
 
-    /// A piece that adds to the reply, such as the next piece of its audio: it comes after the
-    /// pieces before it at `at`, the part of the reply it belongs to, and replaces nothing.
-    case added(Part, at: Int)
+    /// A frame of something that comes beside the reply's value, such as its audio, at `at`, the
+    /// part of the reply it is: it starts, saying what it is; its chunks follow, each adding to
+    /// those before; and it ends.
+    case added(Frame, at: Int)
 
     /// A round of tool calls the model made in the request, as far as the calls themselves don't
     /// say it: what it reasoned to make them, and its provider's state. Given back to it with the

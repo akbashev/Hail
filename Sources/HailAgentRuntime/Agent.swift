@@ -301,65 +301,112 @@ public distributed actor Agent {
     /// One that failed, or was cut off, is answered anew. A turn answers whoever opened it, and no
     /// one takes it over.
     distributed func receive<Output>(
-        _ input: Frame,
+        _ frame: Frame,
         id: InputID,
         through connection: AgentConnection<Output>
     ) async throws -> Receipt
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        switch state.history.place(of: id) {
-        case .open?:
-            // Its turn is running, for whoever opened it: asked again once it's over, it has its reply.
-            throw AgentRuntimeError.busy(.responding)
-        case .closed(let closed)?:
-            if case .replied(let reply) = closed.outcome {
-                let content = try reply.content.value(as: Output.self)
-                // With everything the turn was given, so its caller knows what the reply answers.
-                let given =
-                    [closed.input] + closed.steps.compactMap { if case .said(let more) = $0 { more } else { nil } }
-                try await connection.broadcast(
-                    given.map { AgentRunUpdate(turn: closed.id, event: .received($0, at: $0.at)) } + [
-                        AgentRunUpdate(turn: closed.id, event: .responseRecorded(content: content, at: reply.at)),
-                        AgentRunUpdate(turn: closed.id, event: .runCompleted(at: reply.at)),
-                        AgentRunUpdate(turn: closed.id, event: .idle(at: Date())),
-                    ])
-                return .taken(in: closed.id)
+        var note = Arriving.collected
+        if case .start(let header) = frame {
+            switch state.history.place(of: id) {
+            case .open?:
+                // Its turn is running, for whoever opened it: asked again once it's over, it has its reply.
+                throw AgentRuntimeError.busy(.responding)
+            case .closed(let closed)?:
+                if case .replied(let reply) = closed.outcome {
+                    let content = try reply.content.value(as: Output.self)
+                    // With everything the turn was given, so its caller knows what the reply answers.
+                    let given =
+                        [closed.input] + closed.steps.compactMap { if case .said(let more) = $0 { more } else { nil } }
+                    try await connection.broadcast(
+                        given.map { AgentRunUpdate(turn: closed.id, event: .received($0, at: $0.at)) } + [
+                            AgentRunUpdate(turn: closed.id, event: .responseRecorded(content: content, at: reply.at)),
+                            AgentRunUpdate(turn: closed.id, event: .runCompleted(at: reply.at)),
+                            AgentRunUpdate(turn: closed.id, event: .idle(at: Date())),
+                        ])
+                    // The rest of it, as it's given again, is let by.
+                    note = .answered(in: closed.id)
+                }
+            case nil:
+                break
             }
-        case nil:
-            break
+            // Sound is heard as it comes, by a turn's own connection, or while it's idle: each thing
+            // heard opens a turn by itself, so its giver is promised the first as it starts.
+            if case .collected = note, header.mediaType.needs == .hear {
+                if current?.connection != connection.id, case .busy(let busy) = currentStatus {
+                    throw AgentRuntimeError.busy(busy)
+                }
+                note = .heard(next: TurnID())
+            }
         }
-        // Bytes, such as someone speaking as they speak, go to the model taking them as they come:
-        // what comes of them is taken once it's whole.
-        let content: Content
-        switch input {
-        case .content(let whole): content = whole
-        case .bytes(let data, let type, let final):
-            try begin(type, through: connection)
-            return try give(data, final: final, through: connection)
-        case .continuation(let data, let final):
-            return try give(data, final: final, through: connection)
+        let heard = { if case .heard = note { true } else { false } }()
+        let step = try incoming.take(frame, id: id, through: connection.id, note: note) { _ in heard }
+        switch step {
+        case .started(let note, let chunks?):
+            // Someone speaking, as they speak: the model that hears takes it as it comes.
+            if case .start(let header) = frame {
+                Task { await self.hear(chunks, of: header, as: id, through: connection) }
+            }
+            return note.receipt
+        case .started(let note, nil), .more(let note), .ended(let note):
+            return note.receipt
+        case .whole(_, .answered(let turn)), .whole(_, .heard(let turn)):
+            incoming.done(id)
+            return .taken(in: turn)
+        case .whole(let message, .collected):
+            let body = try Content(message.bytes, of: message.header.mediaType)
+            let said = AgentHistory.Input(id: id, content: Self.said(body, about: message.header.about), at: Date())
+            // Work first, when there's any: a part one of the agent's models takes before the one
+            // that answers, such as a voice message its model that hears takes, is put in words.
+            // Until then nothing is in the history: what's recorded is the text, as if it had been
+            // typed.
+            let models = try await actorSystem.agentRuntime.models(for: state.agentID)
+            let receipt: Receipt
+            if let wording, wording.connection == connection.id {
+                // Something said through this connection is still being put in words: this comes after it.
+                receipt = word(said, with: models, after: wording, through: connection)
+            } else if Self.work(on: said, with: models).isEmpty {
+                receipt = try await take(said, through: connection)
+            } else {
+                if current?.connection != connection.id, case .busy(let busy) = currentStatus {
+                    throw AgentRuntimeError.busy(busy)
+                }
+                receipt = word(said, with: models, after: nil, through: connection)
+            }
+            // To be taken later, its end is given again: it's kept, whole, until then.
+            if case .later = receipt { return receipt }
+            incoming.done(id)
+            return receipt
         }
-        let said = AgentHistory.Input(id: id, content: content, at: Date())
-        // Work first, when there's any: a part one of the agent's models takes before the one that
-        // answers, such as a voice message its model that hears takes, is put in words. Until
-        // then nothing is in the history: what's recorded is the text, as if it had been typed.
-        let models = try await actorSystem.agentRuntime.models(for: state.agentID)
-        if let wording, wording.connection == connection.id {
-            // Something said through this connection is still being put in words: this comes after it.
-            return word(said, with: models, after: wording, through: connection)
-        }
-        if Self.work(on: said, with: models).isEmpty {
-            return try await take(said, through: connection)
-        }
-        if current?.connection != connection.id, case .busy(let busy) = currentStatus {
-            throw AgentRuntimeError.busy(busy)
-        }
-        return word(said, with: models, after: nil, through: connection)
+    }
+
+    /// What's said, after what's said about it: one input, as the agent reads it.
+    private static func said(_ body: Content, about: GeneratedContent?) -> Content {
+        about.map { Content(.structured($0)).appending(body) } ?? body
     }
 
     /// What's said, as text, opens a turn or joins the one the agent is answering through
     /// `connection`: what the agent does with anything typed.
     private func take<Output>(
         _ said: AgentHistory.Input, turn id: TurnID = TurnID(), through connection: AgentConnection<Output>
+    ) async throws -> Receipt
+    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        // One at a time: messages can become whole at the same moment, and the one after joins the
+        // turn the one before opened, once it has.
+        let before = taking
+        let task = Task {
+            _ = await before?.result
+            return try await self.takeNext(said, turn: id, through: connection)
+        }
+        taking = task
+        return try await task.value
+    }
+
+    /// What's being taken, while something is: what's whole after it waits for it.
+    private var taking: Task<Receipt, any Error>?
+
+    private func takeNext<Output>(
+        _ said: AgentHistory.Input, turn id: TurnID, through connection: AgentConnection<Output>
     ) async throws -> Receipt
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
         if let turn = current, turn.connection == connection.id {
@@ -517,6 +564,8 @@ public distributed actor Agent {
     enum Receipt: Codable, Sendable, Equatable {
         case taken(in: TurnID)
         case later(after: TurnID)
+        /// A frame of a message that isn't whole yet: nothing is taken until it is.
+        case arriving
     }
 
     /// The turn it's answering: which turn, the connection it answers through, how to give it more
@@ -525,54 +574,35 @@ public distributed actor Agent {
     /// What's being put in words now, for the connection it came through.
     private var wording: Wording?
 
-    /// What's arriving in parts through a connection, and being taken by one of the agent's models
-    /// as it does: where its bytes go, and the turn the next thing made of it opens, as its
-    /// receipts say.
-    private struct Arriving {
-        /// Which arriving this is: one that's over doesn't touch the next.
-        let id: UUID
-        let connection: ClusterSystem.ActorID
-        var turn: TurnID
-        let bytes: AsyncStream<Data>.Continuation
-    }
+    /// How a message is arriving: collected until it's whole; heard as it comes, each thing heard
+    /// opening the turn promised next; or answered already, in that turn, as it's given again.
+    private enum Arriving: Sendable {
+        case collected
+        case heard(next: TurnID)
+        case answered(in: TurnID)
 
-    private var arriving: Arriving?
-
-    /// Bytes of `type` begin arriving through `connection`, in place of what was arriving through
-    /// it: they go to the agent's model that takes such a thing as it comes.
-    private func begin<Output>(_ type: MediaType, through connection: AgentConnection<Output>) throws
-    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        if current?.connection != connection.id, case .busy(let busy) = currentStatus {
-            throw AgentRuntimeError.busy(busy)
+        /// What its giver is told for a frame of it, before it's whole.
+        var receipt: Receipt {
+            switch self {
+            case .collected: .arriving
+            case .heard(let turn), .answered(let turn): .taken(in: turn)
+            }
         }
-        if let arriving, arriving.connection == connection.id { arriving.bytes.finish() }
-        let (bytes, giving) = AsyncStream.makeStream(of: Data.self)
-        let (id, first) = (UUID(), TurnID())
-        arriving = Arriving(id: id, connection: connection.id, turn: first, bytes: giving)
-        Task { await self.take(bytes, of: type, as: id, through: connection) }
     }
 
-    /// `data`, more of what's arriving through `connection`, and its last when `final` says so:
-    /// refused when no first frame began it. It returns at once, with the turn the next thing made
-    /// of what's arriving will open.
-    private func give<Output>(_ data: Data, final: Bool, through connection: AgentConnection<Output>) throws -> Receipt
-    where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        guard let arriving, arriving.connection == connection.id else {
-            throw AgentRuntimeError.configurationError("Bytes continue a message no first frame began.")
-        }
-        if !data.isEmpty { arriving.bytes.yield(data) }
-        if final { arriving.bytes.finish() }
-        return .taken(in: arriving.turn)
-    }
+    /// The messages arriving through its connections, frame by frame.
+    private var incoming = MessageAggregator<ClusterSystem.ActorID, Arriving>()
 
-    /// Gives `bytes` of `type`, as they arrive, to the agent's model for what they are: the first
-    /// of its models that can take such a thing. Each thing it makes of them, once it's whole, is
-    /// taken as what was said, as anything typed is: it opens a turn, or joins the one running. When the bytes end, or can't be taken, the caller
-    /// is told the turn promised for what wasn't said won't come.
-    private func take<Output>(
-        _ bytes: AsyncStream<Data>, of type: MediaType, as id: UUID, through connection: AgentConnection<Output>
+    /// Gives `chunks`, the sound of the message `id` as it arrives, to the agent's model that
+    /// hears. Each thing it hears, once it's whole, is taken as what was said, after what the
+    /// message's header says about it, as anything typed is: it opens a turn, or joins the one
+    /// running. When the sound ends, or can't be heard, the caller is told the turn promised for
+    /// what wasn't said won't come.
+    private func hear<Output>(
+        _ chunks: AsyncStream<Data>, of header: Header, as id: InputID, through connection: AgentConnection<Output>
     ) async
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
+        let type = header.mediaType
         do {
             let models = try await actorSystem.agentRuntime.models(for: state.agentID)
             guard let model = models.model(for: type.needs) else {
@@ -580,44 +610,42 @@ public distributed actor Agent {
             }
             let taking = try await actorSystem.agentRuntime.listening(for: model.id.identifier, agentID: state.agentID)
             // Each thing said, once it's whole, is one input: received as anything typed is.
-            for try await content in taking.listen(to: bytes, of: type) {
-                guard arriving?.id == id, let promised = arriving?.turn else { break }
-                let said = AgentHistory.Input(id: InputID(), content: content, at: Date())
+            for try await content in taking.listen(to: chunks, of: type) {
+                guard case .heard(let promised)? = incoming[id] else { break }
+                let said = AgentHistory.Input(
+                    id: InputID(), content: Self.said(content, about: header.about), at: Date())
                 var receipt = try await take(said, turn: promised, through: connection)
                 if case .later = receipt {
                     // The turn settled meanwhile is over first: this opens the next.
                     _ = await current?.task.result
                     receipt = try await take(said, turn: promised, through: connection)
                 }
-                if arriving?.id == id { arriving?.turn = TurnID() }
+                incoming[id] = .heard(next: TurnID())
                 // It joined the turn running: the one promised for it doesn't open.
                 if case .taken(let turn) = receipt, turn != promised {
                     try await connection.broadcast(AgentRunUpdate(turn: promised, event: .idle(at: Date())))
                 }
             }
-            if arriving?.id == id, let promised = arriving?.turn {
+            if case .heard(let promised)? = incoming[id] {
                 try await connection.broadcast(AgentRunUpdate(turn: promised, event: .idle(at: Date())))
             }
         } catch {
             let failure = Self.mapEndpointDependencyError(error)
-            if arriving?.id == id, let promised = arriving?.turn {
+            if case .heard(let promised)? = incoming[id] {
                 try? await connection.broadcast([
                     AgentRunUpdate(turn: promised, event: .runFailed(error: failure, at: Date())),
                     AgentRunUpdate(turn: promised, event: .idle(at: Date())),
                 ])
             }
         }
-        if arriving?.id == id {
-            arriving?.bytes.finish()
-            arriving = nil
-        }
+        incoming.done(id)
     }
 
-    /// Whoever speaks through `connection` has said all they will: what's arriving in pieces
-    /// through it has ended, and what's left of it is heard out.
+    /// Whoever speaks through `connection` has said all they will: what's arriving as it comes
+    /// through it has ended, and is heard out; a message that never became whole isn't said.
     distributed func saidAll<Output>(through connection: AgentConnection<Output>)
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        if let arriving, arriving.connection == connection.id { arriving.bytes.finish() }
+        _ = incoming.close(connection.id)
     }
 
     private struct CurrentTurn {
@@ -708,7 +736,7 @@ public distributed actor Agent {
 
     /// The connection a turn answers through, for a caller that asked for ``Spoken``: what the turn
     /// does goes on to `connection`, and its answer is said aloud as it's written, by the agent's
-    /// model that talks, each piece of audio going to `connection` too. The answer is given whole
+    /// model that talks, its audio going to `connection` too, in frames. The answer is given whole
     /// only once it's all said. Any other caller's connection is as it was.
     private func aloud<Output>(_ connection: AgentConnection<Output>, in turn: TurnID) async throws(AgentRuntimeError)
         -> AgentConnection<Output>
@@ -724,10 +752,10 @@ public distributed actor Agent {
         } catch {
             throw Self.mapEndpointDependencyError(error)
         }
-        let speaking = Speaking(talking: talking, logger: actorSystem.log) { piece in
+        let speaking = Speaking(talking: talking, logger: actorSystem.log) { frame in
             // The answer's text is its first part; its audio, the next.
             try await connection.broadcast(
-                AgentRunUpdate(turn: turn, event: .modelOutputAdded(part: .audio(piece), index: 1, at: Date())))
+                AgentRunUpdate(turn: turn, event: .modelOutputAdded(frame, index: 1, at: Date())))
         }
         return AgentConnection<Output>(actorSystem: actorSystem) { update in
             switch update.event {

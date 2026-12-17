@@ -221,6 +221,74 @@ public struct MediaType: RawRepresentable, Codable, Sendable, Hashable, CustomSt
     }
 
     public var description: String { rawValue }
+
+    /// Hail's own content, of any parts, in JSON.
+    public static let content = MediaType(rawValue: "application/vnd.hail.content+json")
+    /// A structured value, in JSON.
+    public static let json = MediaType(rawValue: "application/json")
+}
+
+extension MediaType {
+    /// What audio of `format` is, as a media type: raw samples say their rate, and their channels
+    /// when there's more than one.
+    public init(_ format: AudioFormat) {
+        switch format {
+        case .wav: self.init(rawValue: "audio/wav")
+        case .mp3: self.init(rawValue: "audio/mpeg")
+        case .m4a: self.init(rawValue: "audio/mp4")
+        case .flac: self.init(rawValue: "audio/flac")
+        case .ogg: self.init(rawValue: "audio/ogg")
+        case .webm: self.init(rawValue: "audio/webm")
+        case .pcm16(let rate, let channels):
+            self.init(
+                rawValue: "audio/pcm;rate=\(rate.hertz)" + (channels.count == 1 ? "" : ";channels=\(channels.count)"))
+        }
+    }
+}
+
+/// A message whose bytes don't read as what their media type says they are.
+public struct UnreadableMessage: Error, Codable, Equatable, Sendable, CustomStringConvertible {
+    public let mediaType: MediaType
+    public let why: String
+
+    public var description: String { "A message of \(mediaType) doesn't read: \(why)." }
+}
+
+extension Content {
+    /// The message whose bytes are `data`, of `type`, as what's said: Hail's own content, text or a
+    /// structured value as they are; an image as one; anything else as a file of its type. Refused
+    /// when they don't read as their type says.
+    public init(_ data: Data, of type: MediaType) throws(UnreadableMessage) {
+        func unreadable(_ why: String) -> UnreadableMessage { UnreadableMessage(mediaType: type, why: why) }
+        switch type.essence {
+        case MediaType.content.essence:
+            do {
+                self = try JSONDecoder().decode(Content.self, from: data)
+            } catch {
+                throw unreadable("\(error)")
+            }
+        case MediaType.json.essence:
+            guard let json = String(data: data, encoding: .utf8) else { throw unreadable("it isn't UTF-8") }
+            do {
+                self.init(.structured(try GeneratedContent(json: json)))
+            } catch {
+                throw unreadable("\(error)")
+            }
+        case _ where type.type == "text":
+            guard let text = String(data: data, encoding: .utf8) else { throw unreadable("it isn't UTF-8") }
+            do {
+                self.init(.text(try Text(text)))
+            } catch {
+                throw unreadable("it says nothing")
+            }
+        case "image/png": self.init(.image(Media(.png, .data(data))))
+        case "image/jpeg": self.init(.image(Media(.jpeg, .data(data))))
+        case "image/heic": self.init(.image(Media(.heic, .data(data))))
+        case "image/webp": self.init(.image(Media(.webp, .data(data))))
+        case "image/gif": self.init(.image(Media(.gif, .data(data))))
+        default: self.init(.file(Media(FileFormat(type), .data(data))))
+        }
+    }
 }
 
 extension Content {
@@ -269,16 +337,9 @@ public struct NotOneValue: Error, Codable, Equatable, Sendable, CustomStringConv
 
 /// Anything that can be said to an agent, as Foundation Models' `PromptRepresentable` is: text,
 /// content, or a structured value.
-public protocol ContentRepresentable: FrameRepresentable {
+public protocol ContentRepresentable: Sendable {
     /// It, as what's said: refused when it says nothing.
     var content: Content { get throws(EmptyText) }
-}
-
-extension ContentRepresentable {
-    /// A message in one frame.
-    public var frame: Frame {
-        get throws(EmptyText) { .content(try content) }
-    }
 }
 
 extension Content: ContentRepresentable {

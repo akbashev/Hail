@@ -496,7 +496,7 @@ extension Agent {
     nonisolated func receive<Output>(whole content: Content, id: InputID, through connection: AgentConnection<Output>) async throws
         -> Receipt
     where Output: Codable & Sendable & Generable, Output.PartiallyGenerated: Codable & Sendable {
-        let message = try HailCore.Message(id: id, content)
+        let message = try HailCore.Input(id: id, content)
         guard case .whole(let data) = message.body else { preconditionFailure("A message given at once is whole.") }
         _ = try await receive(.start(message.header), id: id, through: connection)
         _ = try await receive(.chunk(data), id: id, through: connection)

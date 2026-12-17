@@ -43,7 +43,6 @@ public distributed actor Agent {
     /// policy derived from that identity (see
     /// ``AgentRuntimePlugin/SpawnConfigProvider``), so every caller that
     /// addresses the agent activates the same agent, whoever gets there first.
-    public typealias Dependency = AgentID
 
     // Event-sourced state. All mutations happen through `handleEvent`, which
     // delegates to `AgentState.apply(_:)`. Public as an
@@ -91,7 +90,12 @@ public distributed actor Agent {
     /// to continue in. A turn holds it while it runs.
     private var session: AgentSession?
 
-    public init(actorSystem: ClusterSystem, dependency agentID: AgentID) async throws {
+    /// The agent `id`: who it is is the id it's asked for by, as its host names its agents, and
+    /// nothing else says so. One asked for by an id that's no agent's isn't an agent.
+    public init(actorSystem: ClusterSystem, id: VirtualActorID) async throws {
+        guard let agentID = actorSystem.agentRuntime.naming.agentID(id) else {
+            throw AgentRuntimeError.infrastructureFailure("`\(id.rawValue)` is no agent's id")
+        }
         self.actorSystem = actorSystem
         self._agentID = agentID
         self.state = AgentState(agentID: agentID)
@@ -1025,16 +1029,12 @@ public distributed actor Agent {
 extension ClusterSystem {
     /// The agent with this identity, activating it if it is idle.
     ///
-    /// Prefer this over `virtualActors.getActor`: that API is generic over
-    /// the dependency, so passing anything but an `AgentID` compiles and
-    /// fails only at activation. Here the identity is the only input, as it
-    /// must be — an agent's configuration is the host's policy over its id
-    /// (see ``AgentRuntimePlugin/SpawnConfigProvider``).
+    /// An agent is who its id says: asked for by its agent id, it's that agent, with that agent's
+    /// history, and nothing else is passed to say so. Its id among the host's actors is as the host
+    /// names its agents (``AgentNaming``). Its configuration is the host's policy over
+    /// its id (see ``AgentRuntimePlugin/SpawnConfigProvider``).
     public func agent(_ agentID: AgentID) async throws -> Agent {
-        try await virtualActors.getActor(
-            identifiedBy: VirtualActorID(rawValue: agentID.rawValue),
-            dependency: agentID
-        )
+        try await virtualActors.getActor(identifiedBy: agentRuntime.naming.id(agentID))
     }
 }
 

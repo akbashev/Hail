@@ -24,18 +24,15 @@ enum Runner: Sendable {
         case .system:
             .foundationModels(
                 try await system.virtualActors.getActor(
-                    identifiedBy: VirtualActorID(rawValue: "model-runner/foundation-models/\(agentID.rawValue)"),
-                    dependency: FoundationModelRunner.None()))
+                    identifiedBy: VirtualActorID(rawValue: "model-runner/foundation-models/\(agentID.rawValue)")))
         case .llamaCPP:
             .localModels(
                 try await system.virtualActors.getActor(
-                    identifiedBy: VirtualActorID(rawValue: "model-runner/local-models/\(agentID.rawValue)"),
-                    dependency: LocalModelRunner.None()))
+                    identifiedBy: VirtualActorID(rawValue: "model-runner/local-models/\(agentID.rawValue)")))
         default:
             .anyNode(
                 try await system.virtualActors.getActor(
-                    identifiedBy: VirtualActorID(rawValue: "model-runner/any-node/\(agentID.rawValue)"),
-                    dependency: ModelRunner.None()))
+                    identifiedBy: VirtualActorID(rawValue: "model-runner/any-node/\(agentID.rawValue)")))
         }
     }
 

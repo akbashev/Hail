@@ -177,6 +177,9 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
 
     public let spawnConfigProvider: SpawnConfigProvider
 
+    /// How the host names its agents among its actors.
+    public nonisolated let naming: AgentNaming
+
     public var definitionProvider: DefinitionProvider?
 
     /// Host-owned model selection for each turn. A new configuration is
@@ -216,6 +219,7 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         authority: @escaping @Sendable (ClusterSystem) -> any Authority,
         workspaceProvider: @escaping WorkspaceProvider,
         spawnConfigProvider: @escaping SpawnConfigProvider = { AgentSpawnConfig(agentID: $0) },
+        naming: AgentNaming = .byItsAgentID,
         definitionProvider: DefinitionProvider? = nil,
         modelSelectionProvider: @escaping ModelSelectionProvider,
         contextProvider: AgentContextProvider? = nil,
@@ -241,6 +245,7 @@ public actor AgentRuntimePlugin: ActorLifecyclePlugin {
         self.authority = authority
         self.workspaceProvider = workspaceProvider
         self.spawnConfigProvider = spawnConfigProvider
+        self.naming = naming
         self.definitionProvider = definitionProvider
         self.modelSelectionProvider = modelSelectionProvider
         self.contextProvider = contextProvider

@@ -178,7 +178,7 @@
       "location" : "https://github.com/turgai-labs/swift-distributed-actors.git",
       "state" : {
         "branch" : "turgai-integration",
-        "revision" : "6d70f6db0107b0e135b993648b41223c779fc070"
+        "revision" : "2cd70d5dc979d81ba8660b54444cf658daa95676"
       }
     },
     {

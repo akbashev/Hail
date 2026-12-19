@@ -192,12 +192,17 @@ func turnEntries(
         }
 }
 
-/// A call's result as the model reads it later: what it did, and the page it landed on, by
-/// address, to open again. Nothing when it says nothing and landed nowhere.
+/// A call's result as the model reads it later: what it did, the pages it ended, and the page it
+/// landed on, by address, to open again. Nothing when it says nothing, ended none and landed
+/// nowhere.
 func resultContent(_ result: ToolResult) -> Content? {
+    let ended =
+        result.ended.isEmpty
+        ? [] : (try? Text("Ended " + result.ended.map(\.description).joined(separator: ", "))).map { [Part.text($0)] }
+            ?? []
     let landed = result.landed.flatMap { try? Text("→ \($0)") }.map { [Part.text($0)] } ?? []
-    guard let output = result.output.content else { return (try? NonEmpty(landed)).map(Content.init) }
-    return output.appending(contentsOf: landed)
+    guard let output = result.output.content else { return (try? NonEmpty(ended + landed)).map(Content.init) }
+    return output.appending(contentsOf: ended + landed)
 }
 
 /// A closed turn: what was said, the calls that show a page still open, and its answer. A failed,

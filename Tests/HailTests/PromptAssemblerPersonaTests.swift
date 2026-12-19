@@ -125,6 +125,27 @@ struct PromptAssemblyPersonaTests {
         #expect(request.history.map(text(in:)) == ["weather?", "done"])
     }
 
+    @Test("a result says which pages it ended, before where it landed")
+    func resultSaysWhatItEnded() throws {
+        let request = assembleStandardPrompt(
+            try context([
+                try received("weather?"),
+                .called(ToolCall(id: "1", name: "objects", arguments: GeneratedContent(properties: [:])), at: Date()),
+                .resulted(
+                    ToolResult(
+                        toolCallID: "1", name: "objects", output: .text("here"),
+                        landed: ToolPageAddress(rawValue: "objects"),
+                        ended: [ToolPageAddress(rawValue: "weather"), ToolPageAddress(rawValue: "code:weather")]),
+                    at: Date()),
+            ]))
+
+        guard case .toolOutput(let output) = request.openTurn.last else {
+            Issue.record("Expected the result last")
+            return
+        }
+        #expect(text(in: .toolOutput(output)) == "here\nEnded weather, code:weather\n→ objects")
+    }
+
     @Test("the open turn is whole and last")
     func openTurnIsWhole() throws {
         let request = assembleStandardPrompt(

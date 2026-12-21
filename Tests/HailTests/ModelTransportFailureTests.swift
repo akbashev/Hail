@@ -138,6 +138,12 @@ struct ModelTransportFailureTests {
         #expect(anthropic.last.map(isFailure(.requestFailed("HTTP 400: \(body)"))) == true)
     }
 
+    @Test("Apple's own model saying its context is full is a request longer than the context")
+    func applesContextExceededIsReadAsSuch() async throws {
+        let events = try await collect(FailingLanguageModel(recorder: RequestRecorder(), failure: .appleContextExceeded))
+        #expect(events.last.map(isFailure(.contextLengthExceeded)) == true)
+    }
+
     @Test("a request the provider refuses to authorize is not asked again")
     func unauthorizedIsNotRetried() async throws {
         let recorder = RequestRecorder()
@@ -182,6 +188,9 @@ struct ModelTransportFailureTests {
 
 private enum Failure: Sendable {
     case timeoutOnce, timeoutAlways, afterPartial, cancelled, decoding, afterToolCall
+    /// Apple's own model's error for a request longer than its context, as AnyLanguageModel
+    /// passes it on.
+    case appleContextExceeded
     /// The provider answers with this error the first `times` requests.
     case http(HTTPResponse, body: String, times: Int)
 }
@@ -254,6 +263,8 @@ private struct FailingLanguageModel: LanguageModel {
                     case .decoding:
                         throw LanguageModelSession.GenerationError.decodingFailure(
                             .init(debugDescription: "bad output"))
+                    case .appleContextExceeded:
+                        throw applesContextExceeded()
                     case .afterToolCall:
                         let call = Transcript.ToolCall(
                             id: "new-call", toolName: "weather", arguments: GeneratedContent(properties: [:]))

@@ -143,6 +143,12 @@ public struct AgentSession: ~Copyable, Sendable {
         return arrivals
     }
 
+    /// What work started in the turn isn't finished, as the host's pages say: asked before an
+    /// answer ends the turn.
+    public func unfinished() async -> [String] {
+        await pages.unfinished()
+    }
+
     /// Registers every tool through the same authority-aware erased witness.
     public mutating func register<T: Tool>(_ tool: T) {
         tools[tool.name] = AnyTool(tool)

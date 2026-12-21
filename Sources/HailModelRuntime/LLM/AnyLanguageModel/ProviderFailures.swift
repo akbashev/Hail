@@ -5,6 +5,10 @@ public import HailCore
 import struct AsyncHTTPClient.HTTPClientError
 import struct Foundation.URLError
 
+#if canImport(FoundationModels)
+    import FoundationModels
+#endif
+
 #if canImport(FoundationEssentials)
     import FoundationEssentials
     import FoundationInternationalization
@@ -55,7 +59,7 @@ extension ProviderFailures {
         if let error = error as? HTTPTransportError, error.kind == .httpError, let response = error.response {
             return read(response, body: error.body.map { String(decoding: $0, as: UTF8.self) } ?? "")
         }
-        if let error = error as? LanguageModelSession.GenerationError {
+        if let error = error as? AnyLanguageModel.LanguageModelSession.GenerationError {
             switch error {
             case .exceededContextWindowSize: return .failed(.contextLengthExceeded)
             case .rateLimited: return .busy(.rateLimit, retryAfter: nil)
@@ -63,6 +67,17 @@ extension ProviderFailures {
             default: break
             }
         }
+        // Apple's own model, which AnyLanguageModel passes on with Apple's own errors: the same
+        // meanings, in Apple's type.
+        #if canImport(FoundationModels)
+            if let error = error as? FoundationModels.LanguageModelSession.GenerationError {
+                switch error {
+                case .exceededContextWindowSize: return .failed(.contextLengthExceeded)
+                case .rateLimited: return .busy(.rateLimit, retryAfter: nil)
+                default: break
+                }
+            }
+        #endif
         #if Llama
             if let error = error as? LlamaLanguageModelError, error == .promptExceedsContextWindow {
                 return .failed(.contextLengthExceeded)

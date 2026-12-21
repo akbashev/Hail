@@ -64,11 +64,18 @@ public protocol ToolPages: Sendable {
     /// Where the tool called `name` is: the page that links it, for a tool the model calls that
     /// it isn't shown now. None when the host has no such tool.
     func page(linking name: String) async -> ToolPageAddress?
+
+    /// What work started on its pages isn't finished, each in a sentence, such as something being
+    /// written that isn't saved: asked before an answer ends the turn. None when all is done.
+    func unfinished() async -> [String]
 }
 
 extension ToolPages {
     /// A host whose tools are found only by going to their pages.
     public func page(linking name: String) async -> ToolPageAddress? { nil }
+
+    /// A host whose work is done once each call returns.
+    public func unfinished() async -> [String] { [] }
 }
 
 /// A host with no pages.
@@ -152,6 +159,13 @@ public struct CombinedToolPages: ToolPages {
             }
         }
         throw .gone
+    }
+
+    /// What each leaves unfinished, in order.
+    public func unfinished() async -> [String] {
+        var all: [String] = []
+        for pages in pages { all += await pages.unfinished() }
+        return all
     }
 
     /// The first that has the tool says where it is.

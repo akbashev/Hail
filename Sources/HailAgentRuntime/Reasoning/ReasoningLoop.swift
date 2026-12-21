@@ -974,11 +974,8 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         session: inout AgentSession,
         endpoint: any ModelEndpoint,
         calls: TurnCalls,
-        contextRecoveryAttempts: Int = 0,
-        noticesGiven: Int = 0,
-        answersAskedAgainForTheirForm: Int = 0,
+        told: Told = Told(),
         thinking: ModelReasoningOverride? = nil,
-        callsRanOut: Bool = false,
         heard: Int,
         rounds: ToolRounds = ToolRounds(),
         through connection: AgentConnection<Output>
@@ -1000,29 +997,52 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         case .generated(let output):
             switch await settle(heard) {
             case .answer:
-                return output
+                // An answer that leaves work in the turn unfinished isn't given yet: told what isn't
+                // done, the model answers again, finishing it or saying so. Each fact is told once
+                // a turn, so an answer that comes back to what it heard already is given. Whoever
+                // streams the turn is told the output they saw is discarded.
+                let unfinished = await session.unfinished()
+                guard unfinished.contains(where: { !told.unfinished.contains($0) }) else { return output }
+                try await emit(.history(.noticed(.unfinished(unfinished), at: Date())))
+                let next = told.with { $0.unfinished.formUnion(unfinished) }
+                await broadcast(.modelOutputDiscarded(at: Date()), to: connection)
+                let rebuilt = giving(made, back: try await rebuildContext(turnSnapshot))
+                let schemas = told.callsRanOut ? [] : session.schemas()
+                return try await runTurn(
+                    input: TurnRequest(
+                        value: input.value, request: rebuilt.preparedRequest.receiving(arrivals).offering(schemas)),
+                    arrivals: arrivals,
+                    schemas: schemas,
+                    modelTools: told.callsRanOut ? [] : session.allTools(),
+                    turnSnapshot: turnSnapshot,
+                    session: &session,
+                    endpoint: endpoint,
+                    calls: calls,
+                    told: next,
+                    thinking: thinking,
+                    heard: heard,
+                    rounds: made,
+                    through: connection
+                )
             case .heardMore(let said):
                 // More was said while the model answered: asked again from the journal, which has
                 // it, the answer answers all of it. The tools it called have answered, and aren't
                 // run again. Whoever streams the turn is told the output they saw is discarded.
                 await broadcast(.modelOutputDiscarded(at: Date()), to: connection)
                 let rebuilt = giving(made, back: try await rebuildContext(turnSnapshot))
-                let schemas = callsRanOut ? [] : session.schemas()
+                let schemas = told.callsRanOut ? [] : session.schemas()
                 return try await runTurn(
                     input: TurnRequest(
                         value: input.value, request: rebuilt.preparedRequest.receiving(arrivals).offering(schemas)),
                     arrivals: arrivals,
                     schemas: schemas,
-                    modelTools: callsRanOut ? [] : session.allTools(),
+                    modelTools: told.callsRanOut ? [] : session.allTools(),
                     turnSnapshot: turnSnapshot,
                     session: &session,
                     endpoint: endpoint,
                     calls: calls,
-                    contextRecoveryAttempts: contextRecoveryAttempts,
-                    noticesGiven: noticesGiven,
-                    answersAskedAgainForTheirForm: answersAskedAgainForTheirForm,
+                    told: told,
                     thinking: thinking,
-                    callsRanOut: callsRanOut,
                     heard: said,
                     rounds: made,
                     through: connection
@@ -1031,7 +1051,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         case .ranOut(let calls):
             // Told so, journaled, and asked again from the journal, without thinking: the tools
             // it called have answered, and aren't run again. A few times, then it's said why.
-            guard noticesGiven < Self.mostNoticesOfAnAnswerRunningOut else {
+            guard told.answerRanOut < Self.mostNoticesOfAnAnswerRunningOut else {
                 throw AgentRuntimeError.modelThoughtPastAnswer
             }
             try await emit(.history(.noticed(.answerRanOut, at: Date())))
@@ -1047,11 +1067,8 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 session: &session,
                 endpoint: endpoint,
                 calls: calls,
-                contextRecoveryAttempts: contextRecoveryAttempts,
-                noticesGiven: noticesGiven + 1,
-                answersAskedAgainForTheirForm: answersAskedAgainForTheirForm,
+                told: told.with { $0.answerRanOut += 1 },
                 thinking: .disabled,
-                callsRanOut: callsRanOut,
                 heard: heard,
                 rounds: made,
                 through: connection
@@ -1059,27 +1076,24 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         case .outOfShape(let calls, let written):
             // Told so, with what it wrote, journaled, and asked again from the journal: the tools
             // it called have answered, and aren't run again. A few times, then it's said why.
-            guard answersAskedAgainForTheirForm < Self.mostAnswersAskedAgainForTheirForm else {
+            guard told.answersOutOfShape < Self.mostAnswersAskedAgainForTheirForm else {
                 throw AgentRuntimeError.modelAnswerOutOfShape(written: written)
             }
             try await emit(.history(.noticed(.answerOutOfShape(written: written), at: Date())))
             let rebuilt = giving(made, back: try await rebuildContext(turnSnapshot))
-            let schemas = callsRanOut ? [] : session.schemas()
+            let schemas = told.callsRanOut ? [] : session.schemas()
             return try await runTurn(
                 input: TurnRequest(
                     value: input.value, request: rebuilt.preparedRequest.receiving(arrivals).offering(schemas)),
                 arrivals: arrivals,
                 schemas: schemas,
-                modelTools: callsRanOut ? [] : session.allTools(),
+                modelTools: told.callsRanOut ? [] : session.allTools(),
                 turnSnapshot: turnSnapshot,
                 session: &session,
                 endpoint: endpoint,
                 calls: calls,
-                contextRecoveryAttempts: contextRecoveryAttempts,
-                noticesGiven: noticesGiven,
-                answersAskedAgainForTheirForm: answersAskedAgainForTheirForm + 1,
+                told: told.with { $0.answersOutOfShape += 1 },
                 thinking: thinking,
-                callsRanOut: callsRanOut,
                 heard: heard,
                 rounds: made,
                 through: connection
@@ -1087,7 +1101,7 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         case .outOfCalls(let calls):
             // Told so, journaled, and asked once more from the journal, offered no tools: the
             // calls it made have answered, and it says where the work stands.
-            guard !callsRanOut else { throw AgentRuntimeError.toolCallsRanOut(limit: calls.limit) }
+            guard !told.callsRanOut else { throw AgentRuntimeError.toolCallsRanOut(limit: calls.limit) }
             try await emit(.history(.noticed(.toolCallsRanOut(limit: calls.limit), at: Date())))
             let rebuilt = giving(made, back: try await rebuildContext(turnSnapshot))
             return try await runTurn(
@@ -1100,23 +1114,20 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 session: &session,
                 endpoint: endpoint,
                 calls: calls,
-                contextRecoveryAttempts: contextRecoveryAttempts,
-                noticesGiven: noticesGiven,
-                answersAskedAgainForTheirForm: answersAskedAgainForTheirForm,
+                told: told.with { $0.callsRanOut = true },
                 thinking: thinking,
-                callsRanOut: true,
                 heard: heard,
                 rounds: made,
                 through: connection
             )
         case .overflowed(let calls):
-            guard contextRecoveryAttempts < 3 else {
+            guard told.contextRecovered < Self.mostContextRecoveries else {
                 throw AgentRuntimeError.contextLengthExceeded
             }
             // The turn's work so far is folded into the summary; its open pages offer what they
             // offer now, unless the turn has made all its calls.
-            let schemas = callsRanOut ? [] : session.schemas()
-            let modelTools = callsRanOut ? [] : session.allTools()
+            let schemas = told.callsRanOut ? [] : session.schemas()
+            let modelTools = told.callsRanOut ? [] : session.allTools()
             let compactedInput = try await recoverFromContextOverflow(
                 input: input,
                 arrivals: arrivals,
@@ -1137,11 +1148,8 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
                 session: &session,
                 endpoint: endpoint,
                 calls: calls,
-                contextRecoveryAttempts: contextRecoveryAttempts + 1,
-                noticesGiven: noticesGiven,
-                answersAskedAgainForTheirForm: answersAskedAgainForTheirForm,
+                told: told.with { $0.contextRecovered += 1 },
                 thinking: thinking,
-                callsRanOut: callsRanOut,
                 heard: heard,
                 rounds: made,
                 through: connection
@@ -1159,6 +1167,9 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
 
     /// How many times a turn's model is told its answer ran out, and asked again.
     static var mostNoticesOfAnAnswerRunningOut: Int { 2 }
+
+    /// How many times a turn's context is folded into a summary when it overflows.
+    static var mostContextRecoveries: Int { 3 }
 
     /// How many times a turn's model is asked again for an answer in the form asked for: a model
     /// that misses the form with the notice right before it won't keep to it on another try.
@@ -1434,5 +1445,24 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
             return map(modelError: modelError)
         }
         return .infrastructureFailure(String(describing: error))
+    }
+}
+
+/// What a turn has been told so far, of what went wrong in it, each kept to bound its telling: how
+/// often its answer ran out, came out of shape, or overflowed its context; which unfinished work
+/// it heard of; and whether its tool calls ran out.
+struct Told: Sendable {
+    var answerRanOut = 0
+    var answersOutOfShape = 0
+    var contextRecovered = 0
+    /// Each unfinished fact it was told, as its host said it: told once a turn.
+    var unfinished: Set<String> = []
+    var callsRanOut = false
+
+    /// What it's been told, and `change`.
+    func with(_ change: (inout Told) -> Void) -> Told {
+        var told = self
+        change(&told)
+        return told
     }
 }

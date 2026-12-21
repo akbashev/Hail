@@ -241,6 +241,9 @@ extension AgentHistory {
         /// Nothing records it now, as a repeated round runs like any other; it's kept so that
         /// journals that hold it still read.
         case toolCallsRepeated
+        /// It answered while work in the turn was unfinished, each said as its tools say it: the
+        /// answer wasn't given, and it answers again.
+        case unfinished([String])
 
         /// The notice as the model reads it.
         public var words: String {
@@ -251,6 +254,8 @@ extension AgentHistory {
                 "From the runtime: you asked for the same tool calls as in the round before, and they weren't run again. To run them again, call them again; otherwise go on from the results above."
             case .answerOutOfShape(let written):
                 "From the runtime: your answer wasn't in the form asked for, so it wasn't taken. You wrote: \"\(written)\". Write it again in that form."
+            case .unfinished(let things):
+                things.joined(separator: "\n")
             case .toolCallsRanOut(let limit):
                 "From the runtime: this turn has made all \(limit) of its tool calls, so no more can be made in it. Answer now: say what you did and what's left to do, so you can go on when asked."
             }

@@ -1,7 +1,12 @@
 /// A scoped effect is inert configuration. Its operation is available only
 /// after an authority has opened a matching ``EffectToken``.
 public protocol ScopedEffect: Sendable {
+    /// What it gives back when it's done.
     associatedtype Output: Sendable = Void
+    /// How it can fail, in its own domain: why nothing it does was done. One that can fail in any
+    /// way, as a request to another machine can, says so with `any Error`. Being denied isn't one
+    /// of its failures: the authority decides that before any token exists.
+    associatedtype Failure: Error = any Error
 
     /// A stable name for diagnostics and authority decisions.
     var name: String { get }
@@ -12,7 +17,7 @@ public protocol ScopedEffect: Sendable {
     /// unrelated effect value paired with a token for another value.
     static func run(
         in token: borrowing EffectToken<Self>
-    ) async throws -> Output
+    ) async throws(Failure) -> Output
 }
 
 /// An effect whose authority is determined by its component effects.

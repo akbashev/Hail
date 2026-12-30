@@ -285,18 +285,25 @@ struct AnyLanguageModelEndpointTests {
     }
 
     /// A request whose answer reached its token limit is cut short, not answered: it's asked again
-    /// as one that wrote nothing is.
-    @Test("a request whose answer reached its token limit is asked again without thinking")
-    func aRequestCutShortIsAskedAgainWithoutThinking() async throws {
+    /// as one that wrote nothing is. Nothing says an answer is cut short but that it took all the
+    /// tokens its request let it, whether what's written of it is given or can't be read.
+    @Test(
+        "a request whose answer reached its token limit is asked again without thinking",
+        arguments: [false, true], [false, true])
+    func aRequestCutShortIsAskedAgainWithoutThinking(unreadable: Bool, atTheWindow: Bool) async throws {
         let entries: [ModelEntry] = [.prompt(try Content("hello"))]
         for (answersWithoutThinking, ending) in [(true, "generated ok"), (false, "failed thoughtPastAnswer")] {
             let recorded = RecordedOptions()
             let endpoint = AnyLanguageModelEndpoint(
                 languageModel: GoingRoundLanguageModel(
                     recorded: recorded, answersWithoutThinking: answersWithoutThinking,
-                    cutShort: "Now I'll write the wrapper."),
+                    cutShort: "Now I'll write the wrapper.", unreadable: unreadable,
+                    // With its request, the answer fills a window of 64: no limit of its own is set.
+                    fills: atTheWindow ? 63 : 0),
                 modelIdentifier: "test",
                 temperature: 0.5,
+                effectiveContextWindow: atTheWindow ? 64 : nil,
+                answerSize: atTheWindow ? nil : 64,
                 // Thinking on is temperature 1 to the model, off is 0.
                 reasoningSwitch: .init { thinking, options in
                     options.temperature = thinking == .enabled ? 1 : 0
@@ -681,6 +688,10 @@ private struct GoingRoundLanguageModel: LanguageModel {
     let answersWithoutThinking: Bool
     /// What it writes, thinking, before its answer reaches its token limit: none, it writes nothing.
     var cutShort: String? = nil
+    /// Whether what's cut short can't be read, so the model throws as it reaches its limit.
+    var unreadable = false
+    /// How many tokens what's cut short took, when its request set it no limit.
+    var fills = 0
 
     func respond<Content>(
         within session: LanguageModelSession,
@@ -702,18 +713,28 @@ private struct GoingRoundLanguageModel: LanguageModel {
         let recorded = recorded
         let answering = options.temperature == 0 && answersWithoutThinking
         let answer = answering ? "ok" : cutShort ?? ""
-        let reachedTokenLimit = !answering && cutShort != nil
+        // Cut short, the answer has taken all the tokens its request let it: nothing else says so.
+        let used = !answering && cutShort != nil ? options.maximumResponseTokens ?? fills : 1
+        let unreadable = unreadable && !answering
         let stream = AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> {
             continuation in
             let task = Task {
                 await recorded.record(options)
                 let content = answer as! Content
-                var snapshot = LanguageModelSession.ResponseStream<Content>.Snapshot(
+                let snapshot = LanguageModelSession.ResponseStream<Content>.Snapshot(
                     content: content.asPartiallyGenerated(), rawContent: GeneratedContent(answer),
-                    transcriptEntries: [])
-                snapshot.reachedTokenLimit = reachedTokenLimit
+                    transcriptEntries: [],
+                    usage: .init(
+                        input: .init(totalTokenCount: 1, cachedTokenCount: 0),
+                        output: .init(totalTokenCount: used, reasoningTokenCount: 0)))
                 continuation.yield(snapshot)
-                continuation.finish()
+                if unreadable {
+                    continuation.finish(
+                        throwing: LanguageModelSession.GenerationError.decodingFailure(
+                            .init(debugDescription: "The reply isn't complete (length).")))
+                } else {
+                    continuation.finish()
+                }
             }
             continuation.onTermination = { _ in task.cancel() }
         }

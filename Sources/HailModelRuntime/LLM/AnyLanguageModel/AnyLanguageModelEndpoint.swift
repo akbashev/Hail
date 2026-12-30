@@ -235,6 +235,10 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
                         return .provideOutput([.text(.init(content: answer.reading))])
                     }
                     let ending: RequestAttempts.Ending
+                    let options = options(
+                        for: purpose, thinking: attempts.thinking, toolCallsLeft: request.toolCallsLeft)
+                    var response = ResponseSoFar<Output>(
+                        answerLimit: options.maximumResponseTokens, window: effectiveContextWindow)
                     do {
                         try Task.checkCancellation()
                         let mapped = try TranscriptMapping.request(from: request.entries)
@@ -248,13 +252,8 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
                         )
                         session.toolExecutionDelegate = delegate
 
-                        var response = ResponseSoFar<Output>()
                         let stream = session.streamResponse(
-                            to: mapped.prompt,
-                            generating: outputType,
-                            options: options(
-                                for: purpose, thinking: attempts.thinking, toolCallsLeft: request.toolCallsLeft)
-                        )
+                            to: mapped.prompt, generating: outputType, options: options)
                         for try await snapshot in stream {
                             await delegate.underWay()
                             response.receive(snapshot)
@@ -278,6 +277,10 @@ public struct AnyLanguageModelEndpoint: ModelEndpoint {
                             continuation.finish()
                             return
                         }
+                    } catch LanguageModelSession.GenerationError.decodingFailure where response.reachedTokenLimit {
+                        // What was written couldn't be read because it's cut short at its limit: the
+                        // answer ran out of room, which isn't the same as one written wrong.
+                        ending = .ranOut
                     } catch {
                         ending = .failed(failures.read(error))
                     }

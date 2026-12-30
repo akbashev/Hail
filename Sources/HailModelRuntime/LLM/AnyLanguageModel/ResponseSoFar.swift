@@ -30,8 +30,25 @@ struct ResponseSoFar<Output: Generable> {
     /// The usage of the response's final request, as its snapshots report it: its input is how
     /// full the context is.
     private(set) var usage: LanguageModelSession.Usage?
-    /// Whether the provider said the final request stopped at its token limit.
-    private var reachedTokenLimit = false
+    /// The most tokens the request lets its answer take, when it sets a limit.
+    private let answerLimit: Int?
+    /// How many tokens the model's window holds, the request and its answer together, when that's known.
+    private let window: Int?
+
+    init(answerLimit: Int? = nil, window: Int? = nil) {
+        (self.answerLimit, self.window) = (answerLimit, window)
+    }
+
+    /// Whether the final request's answer took all the room it had: the tokens its request let it,
+    /// or what was left of the model's window. It's cut short there. A model ends its answer at a
+    /// limit and says nothing of it, as Foundation Models' does, so what the answer used says it. One
+    /// that ends by itself on its last token reads as cut short too.
+    var reachedTokenLimit: Bool {
+        guard let usage else { return false }
+        if let answerLimit, usage.output.totalTokenCount >= answerLimit { return true }
+        if let window, usage.totalTokenCount >= window { return true }
+        return false
+    }
 
     /// Takes the next snapshot.
     mutating func receive(_ snapshot: LanguageModelSession.ResponseStream<Output>.Snapshot) {
@@ -40,7 +57,6 @@ struct ResponseSoFar<Output: Generable> {
             return count + calls.count
         }
         usage = snapshot.usage
-        reachedTokenLimit = snapshot.reachedTokenLimit
         last = (snapshot.content, snapshot.rawContent)
         guard Output.self == String.self else {
             wroteAfterCalls = calls

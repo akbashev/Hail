@@ -179,7 +179,7 @@ public distributed actor Agent {
     /// references that would otherwise pin this instance are dropped.
     ///
     /// Acceptance unregisters from the active-agent index, so
-    /// `list_agents` stops reporting a passivated agent. The index is only a
+    /// `listAgents` stops reporting a passivated agent. The index is only a
     /// discovery projection; it is not consulted when addressing an agent,
     /// and its availability never controls actor lifecycle. Both actions run
     /// before the final `isWorking` re-check; a turn that slips in mid-way

@@ -5,8 +5,9 @@ import HailCore
 import Synchronization
 import Testing
 
-/// Pages are calls: a page a call lands on opens on top of the page whose tool was called, only
-/// one path is open, and calling a tool further down ends the pages above it.
+/// Pages are calls: a page a call lands on opens on top of those open, and stays open while its
+/// turn goes on, whatever else is called; the model closes one by name, and a turn's end closes
+/// them all.
 @Suite("Pages as calls")
 struct PageStackTests {
     /// What each page shows now, and the tools it offers: none for a page that's gone.
@@ -125,7 +126,7 @@ struct PageStackTests {
         #expect(opened.result.output == .text("did edit"))
         #expect(opened.result.landed == address("code"))
         #expect(opened.page?.output == .text("code: 1"))
-        #expect(session.schemas().map(\.name) == ["save", "explain", "count", "edit", "read"])
+        #expect(session.schemas().map(\.name) == ["save", "explain", "count", "edit", "read", "close_page"])
     }
 
     @Test("a page's tool that lands on its own page stays there, with the page's tools as they are now")
@@ -138,38 +139,48 @@ struct PageStackTests {
 
         #expect(added.page?.output == .text("counter: 1"))
         #expect(added.result.ended.isEmpty)
-        #expect(session.schemas().map(\.name) == ["add", "reset", "count", "edit", "read"])
+        #expect(session.schemas().map(\.name) == ["add", "reset", "count", "edit", "read", "close_page"])
     }
 
-    @Test("a page a page's tool lands on opens on top of it, nested: its tools first, then those below")
-    func pagesNest() async throws {
+    @Test("a page a page's tool lands on opens on top of it: its tools first, then those below")
+    func pagesStack() async throws {
         var session = session(Places())
         _ = try await call(&session, "1", "edit")
         let saved = try await call(&session, "2", "save")
 
         #expect(saved.result.landed == address("object"))
-        #expect(session.schemas().map(\.name) == ["log", "back", "save", "explain", "count", "edit", "read"])
-        // A tool of the page on top keeps both.
+        #expect(
+            session.schemas().map(\.name) == ["log", "back", "save", "explain", "count", "edit", "read", "close_page"])
         #expect(try await call(&session, "3", "log").result.ended.isEmpty)
-        #expect(session.schemas().map(\.name) == ["log", "back", "save", "explain", "count", "edit", "read"])
     }
 
-    @Test("calling a tool of a page further down ends the pages above it, as a function returns to its caller")
-    func callingBelowEndsAbove() async throws {
+    @Test("calling a tool of a page further down ends nothing: the pages above it stay open")
+    func callingBelowKeepsAbove() async throws {
         var session = session(Places())
         _ = try await call(&session, "1", "edit")
         _ = try await call(&session, "2", "save")
 
         let explained = try await call(&session, "3", "explain")
-        #expect(explained.result.ended == [address("object")])
-        #expect(session.schemas().map(\.name) == ["save", "explain", "count", "edit", "read"])
-
-        // Saving again lands on the object again, on top, as before.
-        _ = try await call(&session, "4", "save")
-        #expect(session.schemas().map(\.name) == ["log", "back", "save", "explain", "count", "edit", "read"])
+        #expect(explained.result.ended.isEmpty)
+        #expect(
+            session.schemas().map(\.name) == ["log", "back", "save", "explain", "count", "edit", "read", "close_page"])
     }
 
-    @Test("landing on a page already open goes back to it: the pages above it end")
+    @Test("calling a root tool ends nothing: what it opens goes on top, and the page left can be gone back to")
+    func rootToolsKeepEveryPage() async throws {
+        var session = session(Places())
+        _ = try await call(&session, "1", "edit")
+
+        let read = try await call(&session, "2", "read")
+        #expect(read.result.ended.isEmpty)
+        let counted = try await call(&session, "3", "count")
+        #expect(counted.result.ended.isEmpty)
+        #expect(session.schemas().map(\.name) == ["add", "save", "explain", "count", "edit", "read", "close_page"])
+        // The code page is still there to use.
+        #expect(try await call(&session, "4", "explain").result.failureKind == nil)
+    }
+
+    @Test("landing on a page already open brings it back to the top, as it is now: nothing ends")
     func landingGoesBack() async throws {
         var session = session(Places())
         _ = try await call(&session, "1", "edit")
@@ -177,48 +188,53 @@ struct PageStackTests {
 
         let back = try await call(&session, "3", "back")
         #expect(back.result.landed == address("code"))
-        #expect(back.result.ended == [address("object")])
-        #expect(session.schemas().map(\.name) == ["save", "explain", "count", "edit", "read"])
+        #expect(back.result.ended.isEmpty)
+        #expect(
+            session.schemas().map(\.name) == ["save", "explain", "log", "back", "count", "edit", "read", "close_page"])
     }
 
-    @Test("calling a root tool ends every page: one path is open, never two side by side")
-    func rootToolsEndEveryPage() async throws {
+    @Test("the model closes a page by its address: its tools leave, and the result says it ended")
+    func closingAPage() async throws {
         var session = session(Places())
         _ = try await call(&session, "1", "edit")
         _ = try await call(&session, "2", "save")
 
-        let read = try await call(&session, "3", "read")
-        #expect(read.result.ended == [address("code"), address("object")])
-        #expect(session.schemas().map(\.name) == ["count", "edit", "read"])
+        let closed = try await session.execute(
+            ToolCall(id: "3", name: "close_page", arguments: GeneratedContent(properties: ["page": "code"])))
+        #expect(closed.result.ended == [address("code")])
+        #expect(closed.result.output == .text("Closed `code`."))
+        #expect(session.schemas().map(\.name) == ["log", "back", "count", "edit", "read", "close_page"])
 
-        let counted = try await call(&session, "4", "count")
-        #expect(counted.result.ended.isEmpty)
-        #expect(session.schemas().map(\.name) == ["add", "count", "edit", "read"])
+        // One that isn't open is refused, naming those that are.
+        let missing = try await session.execute(
+            ToolCall(id: "4", name: "close_page", arguments: GeneratedContent(properties: ["page": "code"])))
+        #expect(missing.result.failureKind != nil)
+        #expect(missing.result.output.textRepresentation.contains("Open: `object`"))
+
+        // With none left to close, the tool isn't offered.
+        _ = try await session.execute(
+            ToolCall(id: "5", name: "close_page", arguments: GeneratedContent(properties: ["page": "object"])))
+        #expect(session.schemas().map(\.name) == ["count", "edit", "read"])
     }
 
-    @Test("pages stay open across turns, each opened again as it is now; one that's gone ends, with those above it")
-    func pagesAcrossTurns() async throws {
-        let places = Places()
-        var session = session(places)
+    @Test("a turn's end closes every page: the next turn starts from the root")
+    func aTurnsEndClosesItsPages() async throws {
+        var session = session(Places())
         _ = try await call(&session, "1", "edit")
         _ = try await call(&session, "2", "save")
 
-        places["code"] = ("code: 2", [OfferedTool(name: "save", landing: "object")])
-        #expect(await session.begin(TurnID()).isEmpty)
-        #expect(session.schemas().map(\.name) == ["log", "back", "save", "count", "edit", "read"])
-
-        places["code"] = nil
+        #expect(await session.closePages() == [address("code"), address("object")])
         #expect(await session.begin(TurnID()).isEmpty)
         #expect(session.schemas().map(\.name) == ["count", "edit", "read"])
     }
 
-    @Test("the history says which pages are open, from the bottom up; started again, the agent is back on them")
+    @Test("the history says which pages its open turn has open; a turn that closed has none; started again mid-turn, the agent is back on them")
     func historyKnowsThePages() async throws {
         var session = session(Places())
         var events: [AgentHistory.Event] = [
             .received(AgentHistory.Input(content: try Content("go"), at: Date()), turn: TurnID())
         ]
-        for (id, name) in [("1", "edit"), ("2", "save"), ("3", "explain"), ("4", "save")] {
+        for (id, name) in [("1", "edit"), ("2", "save"), ("3", "explain")] {
             let execution = try await call(&session, id, name)
             events += [
                 .called(ToolCall(id: id, name: name, arguments: GeneratedContent(properties: [:])), at: Date()),
@@ -232,20 +248,17 @@ struct PageStackTests {
         await started.restore(history.openPages)
         #expect(started.schemas().map(\.name) == session.schemas().map(\.name))
 
-        // Folded into a summary, they're still open.
-        let folded = try history.applying(.replied(.init(content: try Content("on it"), at: Date())))
-        let turn = try #require(folded.closed.last?.id)
-        let compacted = try folded.folding(through: .after(turn), kept: .all)
-            .summarized(by: .unwritten)
-        #expect(compacted.openPages == [address("code"), address("object")])
+        // Answered, the turn is closed, and its pages with it.
+        let closed = try history.applying(.replied(.init(content: try Content("on it"), at: Date())))
+        #expect(closed.openPages.isEmpty)
     }
 
-    @Test("started again, a page that's gone ends the pages from it up")
-    func restoringStopsAtAGonePage() async throws {
+    @Test("started again, a page that's gone isn't opened; the others are")
+    func restoringSkipsAGonePage() async throws {
         let places = Places()
         places["code"] = nil
         var session = session(places)
         await session.restore([address("code"), address("object")])
-        #expect(session.schemas().map(\.name) == ["count", "edit", "read"])
+        #expect(session.schemas().map(\.name) == ["log", "back", "count", "edit", "read", "close_page"])
     }
 }

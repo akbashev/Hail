@@ -14,8 +14,9 @@
 func _withEffectUnchecked<Effect: ScopedEffect, Result>(
     _ effect: Effect,
     authority: any Authority = FullAuthority(),
+    decided: Set<AnyHashable> = [],
     isolation: isolated (any Actor)? = #isolation,
     operation: (borrowing EffectToken<Effect>) async throws -> Result
 ) async rethrows -> Result {
-    try await operation(EffectToken(effect, authority: authority))
+    try await operation(EffectToken(effect, authority: authority, decided: decided))
 }

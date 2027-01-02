@@ -24,7 +24,7 @@ import Subprocess
 ///
 /// An effect is inert data. Performing it requires an ``EffectToken`` issued
 /// by `withEffect(_:authority:)` after the current authority grants it.
-public struct FileEffect: ScopedEffect, Sendable {
+public struct FileEffect: ScopedEffect, Hashable, Sendable {
     public enum Action: String, Sendable { case read, write, list }
 
     public let name = "file"
@@ -39,6 +39,23 @@ public struct FileEffect: ScopedEffect, Sendable {
     }
 }
 
+extension FileEffect: PlacedEffect {
+    /// At the file: leave for good is for that file or folder, for what's done with it.
+    public var place: EffectPlace {
+        let words =
+            switch action {
+            case .read: "read \(path)"
+            case .list: "list \(path)"
+            case .write: "write \(path)\n\(content ?? "")"
+            }
+        return EffectPlace(
+            scope: URL(fileURLWithPath: path).standardizedFileURL.path.split(separator: "/").map(String.init),
+            words: words)
+    }
+
+    public var does: String { action.rawValue }
+}
+
 public enum FileResult: Sendable, Equatable {
     case text(String)
     case entries([String])
@@ -49,7 +66,7 @@ public enum FileEffectError: Error, Equatable, Sendable {
     case missingContent
 }
 
-public struct TerminalEffect: ScopedEffect, Sendable {
+public struct TerminalEffect: ScopedEffect, Hashable, Sendable {
 
     public let name = "terminal"
     public let command: String
@@ -65,6 +82,28 @@ public struct TerminalEffect: ScopedEffect, Sendable {
     public var tokens: [String] {
         command.split(separator: " ").map(String.init) + arguments
     }
+}
+
+extension TerminalEffect: PlacedEffect {
+    /// Exactly this command with these arguments, in this directory.
+    public var place: EffectPlace {
+        EffectPlace(
+            scope: [cwd, command] + arguments, words: ([command] + arguments).joined(separator: " ") + " (in \(cwd))")
+    }
+
+    public var does: String { "run" }
+}
+
+extension ProcessEffect: PlacedEffect {
+    /// Exactly this program with these arguments, in this directory.
+    public var place: EffectPlace {
+        let directory = cwd ?? FileManager.default.currentDirectoryPath
+        return EffectPlace(
+            scope: [directory, executable] + arguments,
+            words: ([executable] + arguments).joined(separator: " ") + " (in \(directory))")
+    }
+
+    public var does: String { "run" }
 }
 
 public struct ProcessEffect: ScopedEffect, Sendable {
@@ -111,7 +150,7 @@ public struct ProcessEffect: ScopedEffect, Sendable {
     }
 }
 
-public struct NetworkEffect: ScopedEffect, Sendable {
+public struct NetworkEffect: ScopedEffect, Hashable, Sendable {
 
     public let name = "network"
     public let host: String
@@ -287,8 +326,27 @@ public struct ProcessDependency: Sendable {
     }
 }
 
+extension NetworkEffect: PlacedEffect {
+    /// At its host: leave for good is for the host, whatever's asked of it.
+    public var place: EffectPlace { request.place }
+
+    public var does: String { "request" }
+}
+
+extension NetworkRequest {
+    /// Where it goes: its host, then its path, with leave for good being for the host; said as its
+    /// method and its URL, and what it sends.
+    public var place: EffectPlace {
+        let components = URLComponents(string: url)
+        let host = (components?.host ?? "").lowercased() + (components?.port.map { ":\($0)" } ?? "")
+        let path = (components?.path ?? "").split(separator: "/").map(String.init)
+        let sent = body.map { $0.isEmpty ? "" : "\n\(String(decoding: $0, as: UTF8.self))" } ?? ""
+        return EffectPlace(scope: [host] + path, lasting: 1, words: "\(method) \(url)\(sent)")
+    }
+}
+
 /// The request data authorized by ``NetworkEffect``.
-public struct NetworkRequest: Sendable, Equatable {
+public struct NetworkRequest: Sendable, Hashable {
     public let url: String
     public let method: String
     public let headers: [String: String]
@@ -428,7 +486,7 @@ public enum NetworkEffectError: Error, Equatable, Sendable {
 
 /// An externally visible host operation that is not naturally a file,
 /// terminal, process, or network effect.
-public struct CoordinationEffect: ScopedEffect, Sendable {
+public struct CoordinationEffect: ScopedEffect, Hashable, Sendable {
 
     public let name = "coordination"
     public let subsystem: String
@@ -525,7 +583,7 @@ public func withDependencies<Result>(
     }
 }
 
-public struct ClockEffect: ScopedEffect, Sendable {
+public struct ClockEffect: ScopedEffect, Hashable, Sendable {
     public let name = "clock"
 
     public init() {}

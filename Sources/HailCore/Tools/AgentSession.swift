@@ -45,13 +45,13 @@ public struct TurnTools: Sendable {
 /// The agent's place: the pages it's on, each a call nested in the one below it, from the root up.
 /// The root offers the host's tools; each page, what it links to.
 ///
-/// Pages nest like function calls, and only one path is open: a page a call lands on, or a result
-/// with links, opens on top of the page whose tool was called. Calling a tool of a page further
-/// down ends the pages above it, as code goes on in the caller once a function returns: calling a
-/// root tool ends them all, and landing on a page already open goes back to it. A call still
-/// working is a page too. A tool the model calls that it isn't shown, the host may still have on a
-/// page: that page opens, and the call is made there. Answering ends none of them: the next turn begins where the last one
-/// left off.
+/// Within a turn a page stays open once it's opened: a page a call lands on, or a result with
+/// links, opens on top, and calling a tool anywhere else ends none of them, so the model can go
+/// back to any. Landing on a page already open brings it back to the top. A page ends when the
+/// model closes it, with `close_page`; when what it shows is gone; or when its turn ends, which
+/// closes them all: the next turn starts from the root. A call still working is a page too, and
+/// stays until it finishes. A tool the model calls that it isn't shown, the host may still have on
+/// a page: that page opens, and the call is made there.
 public struct AgentSession: ~Copyable, Sendable {
     private var tools: [String: AnyTool] = [:]
     /// What the addresses calls land on open to: the host's, for this turn.
@@ -78,8 +78,8 @@ public struct AgentSession: ~Copyable, Sendable {
         register(tools: turnTools.tools)
     }
 
-    /// Opens again, after the agent started again, the pages it was on, from the bottom up, each
-    /// as it is now. One that's gone ends there, with what was above it.
+    /// Opens again, after the agent started again mid-turn, the pages it was on, from the bottom
+    /// up, each as it is now. One that's gone isn't opened.
     public mutating func restore(_ addresses: [ToolPageAddress]) async {
         for address in addresses {
             do {
@@ -90,15 +90,16 @@ public struct AgentSession: ~Copyable, Sendable {
                             origin: nil, address: address, running: nil, offered: [],
                             links: page.links.map { AnyTool($0) })))
             } catch {
-                return
+                continue
             }
         }
     }
 
-    /// Begins a turn where the last one left off. Each page with an address is opened again, to
-    /// offer its links as they are now; one that's gone ends, with what's above it. Each call still
-    /// working hears the turn, and offers what it offers now, or finishes: what it came to is
-    /// returned, as what arrived since the last turn.
+    /// Begins a turn. The last one closed its pages, so what's open is what a call still working
+    /// keeps, or what was restored after the agent started again mid-turn. Each page with an
+    /// address is opened again, to offer its links as they are now; one that's gone is closed.
+    /// Each call still working hears the turn, and offers what it offers now, or finishes: what it
+    /// came to is returned, as what arrived since the last turn.
     public mutating func begin(_ turn: TurnID) async -> [Arrival] {
         self.turn = turn
         var arrivals: [Arrival] = []
@@ -114,16 +115,15 @@ public struct AgentSession: ~Copyable, Sendable {
                         token.links = links
                     }
                 case .finished(let returned):
-                    // What it came to arrives with the turn, and what comes next is offered where
-                    // the call was.
+                    // What it came to arrives with the turn, and what comes next is offered on top.
                     guard let origin = frame.read({ $0.origin }) ?? nil else { break }
-                    _ = await ending(above: level)
-                    _ = await land(returned, from: origin, keeping: level)
+                    _ = await closing(at: level)
+                    _ = await land(returned, from: origin)
                     arrivals.append(Arrival(call: origin.call, output: returned.result))
-                    return arrivals
+                    continue
                 case .ended:
-                    _ = await ending(above: level)
-                    return arrivals
+                    _ = await closing(at: level)
+                    continue
                 case .failed:
                     break
                 }
@@ -134,8 +134,8 @@ public struct AgentSession: ~Copyable, Sendable {
                     frame.modify { (token: inout Scope) in token.links = links }
                 } catch {
                     // What the page shows is gone, or can't be reached: it can't offer its links.
-                    _ = await ending(above: level)
-                    return arrivals
+                    _ = await closing(at: level)
+                    continue
                 }
             }
             level += 1
@@ -173,16 +173,21 @@ public struct AgentSession: ~Copyable, Sendable {
     /// Cancels every page, as a turn that failed or was cancelled does: each call still working
     /// stops, the top one first, and is waited for. Only the root is left.
     public mutating func end() async {
-        _ = await ending(above: 0)
+        let open = frames
+        frames = []
+        for frame in open.reversed() {
+            if let token = frame.take() { await token.end() }
+        }
     }
 
-    /// The tools the model can call now: each page's, from the top down, then the root's. A name
-    /// offered higher up hides the same name below.
+    /// The tools the model can call now: each page's, from the top down, then the root's, then the
+    /// one that closes a page, while one can be closed. A name offered higher up hides the same
+    /// name below.
     public func allTools() -> [AnyTool] {
         var seen: Set<String> = []
         let open = frames.reversed().flatMap { $0.read { $0.tools } ?? [] }
         let root = tools.values.sorted { $0.name < $1.name }
-        return (open + root).filter { seen.insert($0.name).inserted }
+        return (open + root + (closeTool.map { [$0] } ?? [])).filter { seen.insert($0.name).inserted }
     }
 
     public func tool(named name: String) -> AnyTool? {
@@ -216,30 +221,31 @@ public struct AgentSession: ~Copyable, Sendable {
         return executions
     }
 
-    /// Ends the pages above the first `level`, the top one first: the addresses of those that had
-    /// one, from the bottom up.
-    private mutating func ending(above level: Int) async -> [ToolPageAddress] {
-        guard level < frames.count else { return [] }
-        let above = frames[level...]
-        frames.removeSubrange(level...)
-        let addresses = above.compactMap { $0.read { $0.address } ?? nil }
-        for frame in above.reversed() {
-            if let token = frame.take() { await token.end() }
+    /// Takes the page at `level` off, and ends it: its address, if it had one.
+    private mutating func closing(at level: Int) async -> [ToolPageAddress] {
+        let frame = frames.remove(at: level)
+        let address = frame.read { $0.address } ?? nil
+        if let token = frame.take() { await token.end() }
+        return address.map { [$0] } ?? []
+    }
+
+    /// Opens `token` on top of the pages open. The links of a call made before are offered as its
+    /// last result has them: that page is replaced, not opened a second time.
+    private mutating func open(_ token: consuming Scope) async {
+        if token.address == nil, token.running == nil, let name = token.origin?.call.name,
+            let again = frames.firstIndex(where: {
+                $0.read { $0.address == nil && $0.running == nil && $0.origin?.call.name == name } ?? false
+            })
+        {
+            _ = await closing(at: again)
         }
-        return addresses
-    }
-
-    /// Opens `token` on top of the first `level` pages, ending any above them: only one path is
-    /// open. The addresses of the pages it ended.
-    private mutating func open(_ token: consuming Scope, keeping level: Int) async -> [ToolPageAddress] {
-        let ended = await ending(above: level)
         frames.append(InnerScope(token))
-        return ended
     }
 
-    /// Runs one call on the page that offers its tool, the topmost that does, or at the root: the
-    /// pages above it end first, as the call is made where it is.
+    /// Runs one call on the page that offers its tool, the topmost that does, or at the root. The
+    /// pages open stay open: the call is made where its tool is, and what it opens goes on top.
     public mutating func execute(_ call: ToolCall) async throws(AgentRuntimeError) -> ToolExecution {
+        if call.name == Self.close { return await close(call) }
         guard
             let level = frames.lastIndex(where: { $0.read { $0.tools.contains { $0.name == call.name } } ?? false })
         else {
@@ -249,20 +255,17 @@ public struct AgentSession: ~Copyable, Sendable {
                 if let address = await pages.page(linking: call.name), let page = try? await pages.open(address),
                     let link = page.links.first(where: { $0.name == call.name })
                 {
-                    let ended = await open(
+                    await open(
                         Scope(
                             origin: nil, address: address, running: nil, offered: [],
-                            links: page.links.map { AnyTool($0) }),
-                        keeping: 0)
-                    return try await start(call, AnyTool(link), keeping: 1, ended: ended)
+                            links: page.links.map { AnyTool($0) }))
+                    return try await start(call, AnyTool(link))
                 }
                 let unknown = unknown(call.name)
                 return ToolExecution(result: result(call, .text("Error: " + unknown), failed: .rejected("\(unknown)")))
             }
-            let ended = await ending(above: 0)
-            return try await start(call, tool, keeping: 0, ended: ended)
+            return try await start(call, tool)
         }
-        let ended = await ending(above: level + 1)
         let frame = frames[level]
         let running =
             frame.read { token -> RunningCall? in
@@ -270,42 +273,94 @@ public struct AgentSession: ~Copyable, Sendable {
             } ?? nil
         if let running {
             let event = await running.channel.call(call.name, arguments: call.arguments)
-            return try await answer(call, by: event, at: level, ended: ended)
+            return try await answer(call, by: event, at: level)
         }
         let link = frame.read { $0.links.first { $0.name == call.name } } ?? nil
-        return try await start(call, link!, keeping: level + 1, ended: ended)
+        return try await start(call, link!)
     }
 
-    /// A call of a tool, on top of the first `level` pages. It's a page of its own while the call
-    /// works with the model, or while the model uses what its result links to.
+    /// The tool that closes a page: the session's own, offered while a page with an address is open.
+    public static let close = "close_page"
+
+    /// The pages that can be closed by name: those with an address, from the bottom up.
+    private var closable: [ToolPageAddress] {
+        frames.compactMap { $0.read { $0.address } ?? nil }
+    }
+
+    /// `close_page`, as the model sees it: which page, among those open.
+    private var closeTool: AnyTool? {
+        let open = closable
+        guard !open.isEmpty else { return nil }
+        return AnyTool(
+            offered: ToolDefinition(
+                name: Self.close,
+                description:
+                    "Close a page you're done with: its tools leave the list. Pages stay open until you close them or the turn ends.",
+                parameters: ToolSchema.object(
+                    name: "ClosePage", description: "The page to close.",
+                    properties: [
+                        DynamicGenerationSchema.Property(
+                            name: "page", description: "The page to close.",
+                            schema: ToolSchema.string(name: "OpenPage", choices: open.map(\.rawValue)))
+                    ])))
+    }
+
+    /// Closes the page the model names: its tools leave the list, and the result says it ended.
+    private mutating func close(_ call: ToolCall) async -> ToolExecution {
+        let named: String? =
+            if case .structure(let properties, _) = call.arguments.kind, case .string(let page)? = properties["page"]?.kind {
+                page
+            } else {
+                nil
+            }
+        guard let named,
+            let level = frames.lastIndex(where: { $0.read { $0.address?.rawValue } == named })
+        else {
+            let open = closable.map { "`\($0)`" }.joined(separator: ", ")
+            let words = "No page `\(named ?? "")` is open." + (open.isEmpty ? "" : " Open: \(open).")
+            return ToolExecution(result: result(call, .text("Error: " + words), failed: .rejected("\(words)")))
+        }
+        let ended = await closing(at: level)
+        return ToolExecution(result: result(call, .text("Closed `\(named)`."), ended: ended))
+    }
+
+    /// Closes every page, as the end of a turn does: the next turn starts from the root. A call
+    /// still working is cancelled. The addresses of the pages it closed, from the bottom up.
+    public mutating func closePages() async -> [ToolPageAddress] {
+        var closed: [ToolPageAddress] = []
+        while !frames.isEmpty { closed = await closing(at: frames.count - 1) + closed }
+        return closed
+    }
+
+    /// A call of a tool, on top of the pages open. It's a page of its own while the call works
+    /// with the model, or while the model uses what its result links to.
     private mutating func start(
-        _ call: ToolCall, _ tool: AnyTool, keeping level: Int, ended: [ToolPageAddress]
+        _ call: ToolCall, _ tool: AnyTool
     ) async throws(AgentRuntimeError) -> ToolExecution {
         let origin = Origin(call: call, turn: turn)
         let running: RunningCall
         do {
             running = try tool.call(generatedContent: call.arguments, authority: authority, origin: origin)
         } catch {
-            return try await failed(call, error, keeping: level, ended: ended)
+            return try await failed(call, error)
         }
         switch await running.answer() {
         case .shown(let page, let offered):
             let links = page.links.map { AnyTool($0) }
-            let closed = await open(
-                Scope(origin: origin, running: running, offered: offered, links: links), keeping: level)
-            return ToolExecution(result: result(call, page.output, ended: ended + closed))
+            await open(Scope(origin: origin, running: running, offered: offered, links: links))
+            return ToolExecution(result: result(call, page.output))
         case .finished(let returned):
             await running.end()
-            return await finished(call, returned, keeping: level, ended: ended)
+            return await finished(call, returned)
         case .failed(let error), .ended(let error):
             await running.end()
-            return try await failed(call, error, keeping: level, ended: ended)
+            return try await failed(call, error)
         }
     }
 
     /// A call the working page at `level` answered.
     private mutating func answer(
-        _ call: ToolCall, by event: ScopeAnswer, at level: Int, ended: [ToolPageAddress]
+        _ call: ToolCall, by event: ScopeAnswer, at level: Int
     ) async throws(AgentRuntimeError) -> ToolExecution {
         switch event {
         case .shown(let page, let offered):
@@ -314,44 +369,49 @@ public struct AgentSession: ~Copyable, Sendable {
                 token.offered = offered
                 token.links = links
             }
-            return ToolExecution(result: result(call, page.output, ended: ended))
+            return ToolExecution(result: result(call, page.output))
         case .failed(let error):
-            // The page goes on as it was; the failure's own page opens on top of it.
-            return try await failed(call, error, keeping: level + 1, ended: ended)
+            // The page goes on as it was; the failure's own page opens on top.
+            return try await failed(call, error)
         case .finished(let returned):
-            let closed = await ending(above: level)
-            return await finished(call, returned, keeping: level, ended: ended + closed)
+            let closed = await closing(at: level)
+            return await finished(call, returned, ended: closed)
         case .ended(let error):
-            let closed = await ending(above: level)
-            return try await failed(call, error, keeping: level, ended: ended + closed)
+            let closed = await closing(at: level)
+            return try await failed(call, error, ended: closed)
         }
     }
 
-    /// A call's result, on top of the first `level` pages: what it links to is offered on a page
-    /// of its own, or the page it landed on is opened.
+    /// A call's result: what it links to is offered on a page of its own, or the page it landed on
+    /// is opened.
     private mutating func finished(
-        _ call: ToolCall, _ returned: CallReturn, keeping level: Int, ended: [ToolPageAddress]
+        _ call: ToolCall, _ returned: CallReturn, ended: [ToolPageAddress] = []
     ) async -> ToolExecution {
-        let landed = await land(returned, from: Origin(call: call, turn: turn), keeping: level)
+        let landed = await land(returned, from: Origin(call: call, turn: turn))
+        // The pages the call finished with close now: the one it landed on stays.
+        var ended = ended
+        for address in returned.closed where address != landed.address {
+            if let level = frames.firstIndex(where: { $0.read { $0.address } == address }) {
+                ended += await closing(at: level)
+            }
+        }
         return ToolExecution(
-            result: result(call, returned.result, landed: landed.address, ended: ended + landed.ended),
+            result: result(call, returned.result, landed: landed.address, ended: ended),
             page: landed.page)
     }
 
     /// What comes after a call's result: its links, on a page of their own; or the page it landed
-    /// on, opened now: going back to it when it's already open, or on top. The addresses of the
-    /// pages that ended for it.
+    /// on, opened now on top: one already open is brought back to the top, as it is now.
     private mutating func land(
-        _ returned: CallReturn, from origin: Origin, keeping level: Int
-    ) async -> (address: ToolPageAddress?, page: ToolPage?, ended: [ToolPageAddress]) {
+        _ returned: CallReturn, from origin: Origin
+    ) async -> (address: ToolPageAddress?, page: ToolPage?) {
         // What the call changed, the root offers as it is now.
         register(tools: returned.offered)
         switch returned.next {
         case .links(let links):
-            guard !links.isEmpty else { return (nil, nil, []) }
-            let ended = await open(
-                Scope(origin: origin, running: nil, offered: [], links: links.map { AnyTool($0) }), keeping: level)
-            return (nil, nil, ended)
+            guard !links.isEmpty else { return (nil, nil) }
+            await open(Scope(origin: origin, running: nil, offered: [], links: links.map { AnyTool($0) }))
+            return (nil, nil)
         case .page(let address):
             let page: ToolPage?
             do {
@@ -361,30 +421,26 @@ public struct AgentSession: ~Copyable, Sendable {
             }
             let links = (page?.links ?? []).map { AnyTool($0) }
             if let open = frames.firstIndex(where: { $0.read { $0.address } == address }) {
-                let ended = await ending(above: open + 1)
-                frames[open].modify { (token: inout Scope) in token.links = links }
-                return (address, page, ended)
+                let frame = frames.remove(at: open)
+                frame.modify { (token: inout Scope) in token.links = links }
+                frames.append(frame)
+                return (address, page)
             }
-            let ended = await open(
-                Scope(origin: origin, address: address, running: nil, offered: [], links: links), keeping: level)
-            return (address, page, ended)
+            await open(Scope(origin: origin, address: address, running: nil, offered: [], links: links))
+            return (address, page)
         }
     }
 
-    /// A failed call, on top of the first `level` pages: its page, whose links are offered on a
-    /// page of their own, like any result's.
-    private mutating func failed(_ call: ToolCall, _ error: any Error, keeping level: Int, ended: [ToolPageAddress])
+    /// A failed call: its page, whose links are offered on a page of their own, like any result's.
+    private mutating func failed(_ call: ToolCall, _ error: any Error, ended: [ToolPageAddress] = [])
         async throws(AgentRuntimeError) -> ToolExecution
     {
         let failure = try AnyTool.failure(error, toolName: call.name)
         let links = failure.page.links.map { AnyTool($0) }
-        var closed: [ToolPageAddress] = []
         if !links.isEmpty {
-            closed = await open(
-                Scope(origin: Origin(call: call, turn: turn), running: nil, offered: [], links: links),
-                keeping: level)
+            await open(Scope(origin: Origin(call: call, turn: turn), running: nil, offered: [], links: links))
         }
-        return ToolExecution(result: result(call, failure.page.output, ended: ended + closed, failed: failure.kind))
+        return ToolExecution(result: result(call, failure.page.output, ended: ended, failed: failure.kind))
     }
 
     private func result(
@@ -438,6 +494,9 @@ extension AnyTool {
             return (error.page, error.kind)
         case let denial as EffectDenied:
             return (.text("Error: \(denial)"), .rejected(denial.refusal))
+        case let asked as EffectAsked:
+            // Nothing failed: what the question says is for the model to act on, as it is.
+            return (.text("\(asked)"), .asked(asked.question))
         case let error as ToolError:
             return (.text(toolErrorMessage(error, toolName: name)), failureKind(for: error))
         case let mismatch as ArgumentMismatch:

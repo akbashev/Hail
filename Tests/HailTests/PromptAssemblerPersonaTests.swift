@@ -84,8 +84,8 @@ struct PromptAssemblyPersonaTests {
         #expect(request.history.map(text(in:)) == ["weather?", "sunny"])
     }
 
-    @Test("an earlier turn keeps the call that last landed on each page, with its address")
-    func earlierTurnKeepsItsLastLandings() throws {
+    @Test("an earlier turn keeps no page: its pages closed with it, so its landings are its work, like the rest")
+    func earlierTurnKeepsNoPage() throws {
         let address = ToolPageAddress(rawValue: "weather")
         let landing = { (id: String, did: String) -> [AgentHistory.Event] in
             [
@@ -101,7 +101,7 @@ struct PromptAssemblyPersonaTests {
                     replied(try Content("done"))
                 ]))
 
-        #expect(request.history.map(text(in:)) == ["weather?", "", "checked again\n→ weather", "done"])
+        #expect(request.history.map(text(in:)) == ["weather?", "done"])
     }
 
     @Test("an earlier turn drops the page of one the agent left: that call is kept as what it did")

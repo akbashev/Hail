@@ -23,10 +23,10 @@ public struct AgentHistory: Codable, Sendable, Equatable {
         self.init(earlier: nil, closed: [], open: nil)
     }
 
-    /// The pages the agent is on, from the bottom up, as the results say: each page a call landed
-    /// on, until a call ended it.
+    /// The pages the agent is on, from the bottom up, as the results of its open turn say: each
+    /// page a call landed on, until a call ended it. A turn that closed closed its pages.
     public var openPages: [ToolPageAddress] {
-        Self.pages(from: earlier?.open ?? [], after: closed.map(\.steps) + (open.map { [$0.steps] } ?? []))
+        Self.pages(from: [], after: open.map { [$0.steps] } ?? [])
     }
 
     /// The pages open after `turns`, starting from `pages`.

@@ -206,6 +206,8 @@ public struct ToolMacro: MemberMacro, ExtensionMacro {
                             public typealias Effect = \(command.effectType)
                             public let owner: \(type)
                             public var name: String { "\(groupName)_\(command.name)" }
+                            public static let command = CommandName(tool: "\(groupName)", command: "\(command.name)")
+                            public var command: CommandName? { Self.command }
                             public var description: String { "\(command.description ?? command.name)" }
                             public var schema: ToolDefinition { ToolDefinition(name: name, description: description, parameters: Input.generationSchema) }
                             public func effect(for input: Input) throws -> Effect { \(invocation) }

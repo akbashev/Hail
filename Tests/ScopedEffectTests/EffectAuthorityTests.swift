@@ -38,7 +38,7 @@ private struct SchedulingEffect: ScopedEffect {
     }
 }
 
-private struct ChildRunnableEffect: ScopedEffect {
+private struct ChildRunnableEffect: ScopedEffect, Hashable {
     typealias Output = String
 
     let name = "child-runnable"
@@ -73,6 +73,64 @@ private struct ComposedEffect: CompositeScopedEffect {
 
     static func run(in token: borrowing EffectToken<ComposedEffect>) async throws -> String {
         try await token.run(token.withConfiguration { $0.child })
+    }
+}
+
+/// An effect built from two children: it runs both, then one it didn't declare.
+private struct PairedEffect: CompositeScopedEffect {
+    typealias Output = [String]
+
+    let name = "paired"
+    let first: ChildRunnableEffect
+    let second: ChildRunnableEffect
+    /// Run as well, and not declared.
+    let undeclared: ChildRunnableEffect?
+
+    var childEffects: [any ScopedEffect] { [first, second] }
+
+    static func run(in token: borrowing EffectToken<PairedEffect>) async throws -> [String] {
+        let effect = token.withConfiguration { $0 }
+        var ran = [try await token.run(effect.first), try await token.run(effect.second)]
+        if let undeclared = effect.undeclared { ran.append(try await token.run(undeclared)) }
+        return ran
+    }
+}
+
+/// An effect built from a child that can't be told from another, as it isn't `Hashable`.
+private struct OpaquePartEffect: CompositeScopedEffect {
+    let name = "opaque-part"
+    let child = SchedulingEffect()
+
+    var childEffects: [any ScopedEffect] { [child] }
+
+    static func run(in token: borrowing EffectToken<OpaquePartEffect>) async throws {
+        try await token.run(token.withConfiguration { $0.child })
+    }
+}
+
+/// Grants everything, and keeps what it was asked: each effect by itself, and each group.
+private final class RecordingAuthority: Authority {
+    let single = Mutex<[String]>([])
+    let groups = Mutex<[[String]]>([])
+    /// Whether it decides a group as one, or leaves each of its effects to be decided by itself.
+    let decidesGroups: Bool
+
+    init(decidesGroups: Bool) { self.decidesGroups = decidesGroups }
+
+    func decision<Effect: ScopedEffect>(on effect: Effect) async -> EffectDecision {
+        if let composite = effect as? any CompositeScopedEffect { return await composite.decision(using: self) }
+        single.withLock { $0.append((effect as? ChildRunnableEffect)?.value ?? effect.name) }
+        return .granted
+    }
+
+    func decision(onAll effects: [any ScopedEffect]) async -> EffectDecision {
+        guard decidesGroups else {
+            var decisions: [(name: String, decision: EffectDecision)] = []
+            for effect in effects { decisions.append((effect.name, await decision(on: effect))) }
+            return .all(decisions)
+        }
+        groups.withLock { $0.append(effects.map { ($0 as? ChildRunnableEffect)?.value ?? $0.name }) }
+        return .granted
     }
 }
 
@@ -220,6 +278,44 @@ struct EffectAuthorityTests {
         #expect(!activated)
     }
 
+    @Test("Asked of whoever decides, the gated scope throws EffectAsked, and nothing runs")
+    func gatedScopeThrowsOnAsked() async {
+        let question = EffectQuestion("May it greet?", asked: Data("greeting".utf8))
+        let authority = CompositeAuthority()
+            .granting(for: DecisionGreeterEffect.self) { _ in .asked(question) }
+        var activated = false
+        do {
+            _ = try await withEffect(DecisionGreeterEffect(greeting: "Hello"), authority: authority) { token in
+                activated = true
+                return token.greet("x")
+            }
+            Issue.record("expected EffectAsked")
+        } catch let asked as EffectAsked {
+            #expect(asked.effect == "greeter")
+            #expect(asked.question == question)
+            #expect("\(asked)" == "May it greet?")
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+        #expect(!activated)
+    }
+
+    @Test("Several decisions are one: denied before asked, asked before granted")
+    func severalDecisionsAreOne() async {
+        let question = EffectQuestion("May it?")
+        #expect(EffectDecision.all([("a", .granted), ("b", .granted)]) == .granted)
+        #expect(EffectDecision.all([("a", .granted), ("b", .asked(question))]) == .asked(question))
+        #expect(
+            EffectDecision.all([("a", .asked(question)), ("b", .denied("no"))]) == .denied(EffectRefusal("b: no")))
+
+        let asks = CompositeAuthority().granting(for: DecisionGreeterEffect.self) { _ in .asked(question) }
+        let grants = CompositeAuthority().grantingAll(for: DecisionGreeterEffect.self)
+        let refuses = CompositeAuthority().granting(for: DecisionGreeterEffect.self) { _ in .denied("no") }
+        let effect = DecisionGreeterEffect(greeting: "Hello")
+        #expect(await IntersectingAuthority([grants, asks]).decision(on: effect) == .asked(question))
+        #expect(await IntersectingAuthority([asks, refuses]).decision(on: effect) == .denied("no"))
+    }
+
     @Test("Deny-by-default also closes the gated scope")
     func gatedScopeDenyByDefault() async {
         await #expect(throws: EffectDenied.self) {
@@ -270,6 +366,60 @@ struct EffectAuthorityTests {
         await #expect(throws: EffectDenied(effect: "composed", refusal: refusal)) {
             try await withEffect(composed, authority: authority) { token in try await ComposedEffect.run(in: token) }
         }
+    }
+
+    @Test("A composite's declared parts are decided once, with it, and not again as they run")
+    func declaredPartsAreDecidedOnce() async throws {
+        let authority = RecordingAuthority(decidesGroups: false)
+        let paired = PairedEffect(
+            first: ChildRunnableEffect(value: "a"), second: ChildRunnableEffect(value: "b"), undeclared: nil)
+        let ran = try await withEffect(paired, authority: authority) { token in try await PairedEffect.run(in: token) }
+        #expect(ran == ["a", "b"])
+        #expect(authority.single.withLock { $0 } == ["a", "b"])
+    }
+
+    @Test("A part a composite runs without declaring it is decided as it runs")
+    func undeclaredPartsAreDecidedAsTheyRun() async throws {
+        let authority = RecordingAuthority(decidesGroups: false)
+        let paired = PairedEffect(
+            first: ChildRunnableEffect(value: "a"), second: ChildRunnableEffect(value: "b"),
+            undeclared: ChildRunnableEffect(value: "c"))
+        _ = try await withEffect(paired, authority: authority) { token in try await PairedEffect.run(in: token) }
+        #expect(authority.single.withLock { $0 } == ["a", "b", "c"])
+
+        // Refused as it runs, with the declared ones granted up front.
+        let refusing = CompositeAuthority().granting(for: ChildRunnableEffect.self) {
+            $0.value == "c" ? .denied("not c") : .granted
+        }
+        await #expect(throws: EffectDenied(effect: "child-runnable", refusal: "not c")) {
+            try await withEffect(paired, authority: refusing) { token in try await PairedEffect.run(in: token) }
+        }
+    }
+
+    @Test("A declared part that can't be told from another is decided again as it runs")
+    func opaquePartsAreDecidedAsTheyRun() async throws {
+        let authority = RecordingAuthority(decidesGroups: false)
+        try await withEffect(OpaquePartEffect(), authority: authority) { token in
+            try await OpaquePartEffect.run(in: token)
+        }
+        #expect(authority.single.withLock { $0 } == ["scheduler", "scheduler"])
+    }
+
+    @Test("An authority is given a composite's declared parts together, as one group")
+    func anAuthorityDecidesAGroupAsOne() async throws {
+        let authority = RecordingAuthority(decidesGroups: true)
+        let paired = PairedEffect(
+            first: ChildRunnableEffect(value: "a"), second: ChildRunnableEffect(value: "b"), undeclared: nil)
+        _ = try await withEffect(paired, authority: authority) { token in try await PairedEffect.run(in: token) }
+        #expect(authority.groups.withLock { $0 } == [["a", "b"]])
+        #expect(authority.single.withLock { $0 }.isEmpty)
+
+        // Each authority of several is given the group as one.
+        let other = RecordingAuthority(decidesGroups: true)
+        _ = try await withEffect(paired, authority: IntersectingAuthority([authority, other])) { token in
+            try await PairedEffect.run(in: token)
+        }
+        #expect(other.groups.withLock { $0 } == [["a", "b"]])
     }
 
     @Test("Every gated decision is reported to the audit observer")

@@ -55,6 +55,9 @@ public enum ToolFailureKind: Codable, Sendable, Equatable {
     case invalidArguments
     /// The request was understood but the operation was refused, as the refusal says.
     case rejected(EffectRefusal)
+    /// Not run: whoever decides whether it may was asked, as the question says. Nothing failed, and
+    /// the call is made again once they answer.
+    case asked(EffectQuestion)
     /// The tool could not currently be reached or configured to run.
     case unavailable
     /// The tool ran into an execution failure that is not otherwise classified.

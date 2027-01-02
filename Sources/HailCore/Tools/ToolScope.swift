@@ -259,7 +259,7 @@ func call<T: Tool>(_ tool: T, _ input: T.Input, authority: any Authority, origin
     let task = Task {
         do {
             let returned = try await withScope(channel) { scope in
-                try await withEffect(effect, authority: authority) { token in
+                try await withEffect(effect, authority: authority, called: tool.command) { token in
                     try await tool.run(input, in: scope, token: token)
                 }
             }

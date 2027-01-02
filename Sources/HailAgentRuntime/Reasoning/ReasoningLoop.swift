@@ -955,9 +955,12 @@ struct ReasoningLoop<ClockType: Clock>: Sendable where ClockType.Duration == Dur
         do {
             result = try await body(&session)
         } catch {
+            // The turn is over however it ended: its pages close with it.
+            _ = await session.closePages()
             await keepSession(session)
             throw error
         }
+        _ = await session.closePages()
         await keepSession(session)
         return result
     }

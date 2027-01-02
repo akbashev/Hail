@@ -30,7 +30,7 @@ public struct AgentTool {
 
     public let name = "agent"
     public let description =
-        "Discover and communicate with other agents. Use list_agents to find currently active agents, or send to a previously known agent id. "
+        "Discover and communicate with other agents. Use listAgents to find currently active agents, or send to a previously known agent id. "
         + "Messages are queued asynchronously on a best-effort basis: the recipient processes them in its own time and responds with a message of its own — do not expect a synchronous reply or delivery across a process restart. "
         + "The current agent is not a valid recipient; continue the task in this turn instead of sending a message to yourself."
 
@@ -44,10 +44,10 @@ public struct AgentTool {
                 properties: [
                     .init(
                         name: "action",
-                        description: "The action to perform: send or list_agents.",
+                        description: "The action to perform: send or listAgents.",
                         schema: ToolSchema.string(
                             name: "AgentAction",
-                            choices: ["send", "list_agents"]
+                            choices: ["send", "listAgents"]
                         )
                     ),
                     .init(
@@ -156,7 +156,7 @@ public struct AgentTool {
 @Generable
 public enum AgentToolAction: String, Codable, Sendable {
     case send
-    case listAgents = "list_agents"
+    case listAgents
 }
 
 @Generable

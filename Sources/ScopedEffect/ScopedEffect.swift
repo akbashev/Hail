@@ -29,23 +29,33 @@ public protocol CompositeScopedEffect: ScopedEffect {
     /// The static child effects this operation is built from. Declaring the
     /// list is the composition: the default ``decision(using:)`` derives
     /// from it, and readers can see the dependency graph before anything
-    /// runs. Children spawned dynamically inside `run` are not listed;
-    /// they are checked against the same authority at spawn time.
+    /// runs. Deciding the composite decides them with it, as one group: one
+    /// that is `Hashable` isn't decided again as it runs, in that activation.
+    /// Children spawned dynamically inside `run` are not listed, nor is one
+    /// that differs from what was listed; they are checked against the same
+    /// authority at spawn time.
     var childEffects: [any ScopedEffect] { get }
 
     func decision(using authority: any Authority) async -> EffectDecision
 }
 
+/// What deciding `effect` decides with it: the parts it declares, and theirs, each by its value.
+/// A part that isn't `Hashable` can't be told from another, so it's decided as it runs.
+func declaredParts(of effect: any ScopedEffect) -> Set<AnyHashable> {
+    guard let composite = effect as? any CompositeScopedEffect else { return [] }
+    var parts: Set<AnyHashable> = []
+    for child in composite.childEffects {
+        if let value = child as? any Hashable { parts.insert(AnyHashable(value)) }
+        parts.formUnion(declaredParts(of: child))
+    }
+    return parts
+}
+
 extension CompositeScopedEffect {
-    /// Grants only when every declared child effect is granted; denials name the refusing
-    /// children, and keep what each refused.
+    /// Its declared child effects, decided together as one group: granted only when every one
+    /// is; denials name the refusing children, and keep what each refused.
     public func decision(using authority: any Authority) async -> EffectDecision {
-        var denials: [EffectRefusal] = []
-        for child in childEffects {
-            guard case .denied(let refusal) = await authority.decision(on: child) else { continue }
-            denials.append(EffectRefusal("\(child.name): \(refusal.reason)", refused: refusal.refused))
-        }
-        return denials.isEmpty ? .granted : .denied(.joined(denials))
+        await authority.decision(onAll: childEffects)
     }
 }
 
@@ -95,17 +105,7 @@ public struct CombinedEffect<Left: ScopedEffect, Right: ScopedEffect>:
     }
 
     public func decision(using authority: any Authority) async -> EffectDecision {
-        let decisions = [
-            (left.name, await authority.decision(on: left)),
-            (right.name, await authority.decision(on: right)),
-        ]
-
-        let denials = decisions.compactMap { name, decision -> EffectRefusal? in
-            guard case .denied(let refusal) = decision else { return nil }
-            return EffectRefusal("\(name): \(refusal.reason)", refused: refusal.refused)
-        }
-
-        return denials.isEmpty ? .granted : .denied(.joined(denials))
+        await authority.decision(onAll: childEffects)
     }
 
     public static func run(
@@ -163,14 +163,18 @@ extension ScopedEffect {
 public struct EffectToken<Effect: ScopedEffect>: ~Escapable, ~Sendable {
     private let effect: Effect
     private let authority: any Authority
+    /// The parts decided with it, as one group: granted already, for as long as it's open.
+    private let decided: Set<AnyHashable>
 
     @_lifetime(borrow effect)
     init(
         _ effect: borrowing Effect,
-        authority: any Authority
+        authority: any Authority,
+        decided: Set<AnyHashable> = []
     ) {
         self.effect = copy effect
         self.authority = authority
+        self.decided = decided
     }
 
     /// Accesses inert effect configuration from inside the token.
@@ -185,7 +189,8 @@ public struct EffectToken<Effect: ScopedEffect>: ~Escapable, ~Sendable {
     }
 
     /// Opens and runs a child effect after checking the same authority against
-    /// that concrete child value.
+    /// that concrete child value, unless it was decided with this effect, as a
+    /// part it declares.
     public func run<Child: ScopedEffect>(
         _ child: Child
     ) async throws -> Child.Output {
@@ -200,6 +205,15 @@ public struct EffectToken<Effect: ScopedEffect>: ~Escapable, ~Sendable {
         _ child: Child,
         operation: (borrowing EffectToken<Child>) async throws -> Result
     ) async throws -> Result {
+        // Decided with this effect, as one group: it isn't decided again.
+        if let value = child as? any Hashable, decided.contains(AnyHashable(value)) {
+            return try await _withEffectUnchecked(
+                child,
+                authority: authority,
+                decided: decided,
+                operation: operation
+            )
+        }
         let decision = await authority.decision(on: child)
         EffectAudit.record(child, decision)
         switch decision {
@@ -207,10 +221,13 @@ public struct EffectToken<Effect: ScopedEffect>: ~Escapable, ~Sendable {
             return try await _withEffectUnchecked(
                 child,
                 authority: authority,
+                decided: declaredParts(of: child),
                 operation: operation
             )
         case .denied(let refusal):
             throw EffectDenied(effect: child.name, refusal: refusal)
+        case .asked(let question):
+            throw EffectAsked(effect: child.name, question: question)
         }
     }
 }

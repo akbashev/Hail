@@ -87,6 +87,9 @@ public struct CallReturn: Sendable {
     /// name or beside them: a call that changes what there is, such as what a tool chooses from,
     /// offers it again as it is now.
     public private(set) var offered: [any Tool] = []
+    /// The pages the call finished with, closed once it returns: a page's own tool ends the page by
+    /// its own rules, as saving a form does.
+    public private(set) var closed: [ToolPageAddress] = []
 
     public enum Next: Sendable {
         /// Tools the model can call next, offered beside the result.
@@ -121,6 +124,13 @@ public struct CallReturn: Sendable {
     public func offering(_ tools: [any Tool]) -> CallReturn {
         var returned = self
         returned.offered += tools
+        return returned
+    }
+
+    /// This result, closing `pages`: those the call finished with.
+    public func closing(_ pages: [ToolPageAddress]) -> CallReturn {
+        var returned = self
+        returned.closed += pages
         return returned
     }
 }
@@ -166,6 +176,8 @@ public protocol Tool<Input>: Sendable {
     var name: String { get }
     var description: String { get }
     var schema: ToolDefinition { get }
+    /// The command it is of its tool, when it's one: what its effects are asked for by.
+    var command: CommandName? { get }
     /// An optional tool-owned restriction. The host intersects it with the
     /// lane authority before minting any effect token. Tools never receive
     /// the lane authority itself and therefore cannot widen it.
@@ -183,6 +195,7 @@ public protocol Tool<Input>: Sendable {
 
 extension Tool {
     public var authorityRestriction: (any Authority)? { nil }
+    public var command: CommandName? { nil }
 
     /// The authority its effects are checked against: the lane's, narrowed by its own restriction.
     func effective(_ authority: any Authority) -> any Authority {
